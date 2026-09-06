@@ -71,6 +71,18 @@ interval_days = 7
 snooze_hours = 24
 notifications_enabled = true
 
+# A non-desktop fallback channel for overdue-backup reminders, in case
+# nobody is logged into the desktop session when notify-send fires.
+# The URL itself is never stored here -- set it with
+# `pdbu notifications set-webhook <url>`, which keeps it in the desktop
+# keyring instead.
+[notifications]
+fallback_enabled = false
+fallback_kind = "webhook"          # "webhook" | "ntfy"
+fallback_on_overdue = true
+fallback_on_backup_failure = true
+fallback_timeout_seconds = 10
+
 [logging]
 retention_days = 90
 verbose = false

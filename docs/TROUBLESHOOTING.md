@@ -1,5 +1,10 @@
 # Troubleshooting
 
+Run `pdbu doctor` first — it automates most of the checks on this page
+(PATH shadowing, notify-send/fallback notification availability, the
+systemd reminder timer's actual state, stale operation locks, and
+per-drive backup staleness) and points at what to run next.
+
 ## "Destination does not exist" / backup refuses to start
 
 PDBU checks that the drive is *actually mounted* before backing up — it
@@ -72,6 +77,8 @@ prefer a Linux-native remote filesystem when metadata fidelity matters.
 
 ## No desktop notifications appear when a backup is overdue
 
+- Run `pdbu doctor` — it checks exactly this (notify-send presence, the
+  reminder timer's enabled/active state and when it last actually ran).
 - `notify-send` must be installed (`libnotify-bin`) and
   `reminders.notifications_enabled` must be `true` in config.
 - Check the timer is active: `systemctl --user status pdbu-reminder.timer`.
@@ -82,6 +89,22 @@ prefer a Linux-native remote filesystem when metadata fidelity matters.
   recently, `pdbu reminder-check` intentionally stays silent until the
   throttle window passes. Run `pdbu schedule` to confirm a backup is
   actually due.
+- A desktop popup only reaches you if you're logged into the desktop
+  session when it fires. If you're often away, add a fallback channel —
+  `pdbu notifications set-webhook <url>` (a webhook or an
+  [ntfy.sh](https://ntfy.sh) topic URL with `--kind ntfy`) — so an
+  overdue reminder also reaches you by push/email/etc. Verify it with
+  `pdbu notifications test`.
+
+## One backup drive keeps going stale without you noticing
+
+If drive A gets backed up on schedule but drive B doesn't (or vice
+versa), the overall "last successful backup" can still look healthy,
+because it used to reflect only the single most recent success across
+*either* drive. `pdbu status` and `pdbu doctor` now report each
+configured destination's own last-success time and flag it individually
+if it's overdue — check those rather than relying on the top-line
+summary alone.
 
 ## `pdbu` runs a different program than expected
 

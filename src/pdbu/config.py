@@ -101,6 +101,25 @@ class RemindersConfig:
 
 
 @dataclass
+class NotificationsConfig:
+    """A non-desktop fallback channel for reminders (see :mod:`pdbu.notifications`).
+
+    ``notify-send`` requires someone to be logged into the desktop session
+    when it fires; this is a companion channel (a webhook or an ntfy.sh
+    topic) so an overdue-backup reminder can still reach the user if
+    nobody is at the machine. The URL itself is a secret (it often
+    encodes an implicit bearer token) and is stored via
+    :mod:`pdbu.secrets_store`, never here in plain text.
+    """
+
+    fallback_enabled: bool = False
+    fallback_kind: str = "webhook"  # "webhook" | "ntfy"
+    fallback_on_overdue: bool = True
+    fallback_on_backup_failure: bool = True
+    fallback_timeout_seconds: int = 10
+
+
+@dataclass
 class LoggingConfig:
     retention_days: int = 90
     verbose: bool = False
@@ -124,6 +143,7 @@ class Config:
     )
     ssh: SSHConfig = field(default_factory=SSHConfig)
     reminders: RemindersConfig = field(default_factory=RemindersConfig)
+    notifications: NotificationsConfig = field(default_factory=NotificationsConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
     gui: GuiConfig = field(default_factory=GuiConfig)
 
@@ -136,6 +156,7 @@ _SECTION_TYPES = {
     "drive_b": DriveConfig,
     "ssh": SSHConfig,
     "reminders": RemindersConfig,
+    "notifications": NotificationsConfig,
     "logging": LoggingConfig,
     "gui": GuiConfig,
 }
@@ -327,6 +348,11 @@ def validate(cfg: Config) -> list[str]:
         errors.append("reminders.interval_days must be > 0")
     if cfg.reminders.snooze_hours <= 0:
         errors.append("reminders.snooze_hours must be > 0")
+
+    if cfg.notifications.fallback_kind not in ("webhook", "ntfy"):
+        errors.append("notifications.fallback_kind must be 'webhook' or 'ntfy'")
+    if cfg.notifications.fallback_timeout_seconds <= 0:
+        errors.append("notifications.fallback_timeout_seconds must be > 0")
 
     if cfg.logging.retention_days < 0:
         errors.append("logging.retention_days must be >= 0")

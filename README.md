@@ -214,18 +214,36 @@ pdbu schedule                    # show current schedule status
 ```
 
 Reminders are based on the last **successful** backup only — a failed or
-cancelled attempt doesn't reset the countdown. A `systemd --user` timer
-(`pdbu-reminder.timer`, installed by `install.sh`) runs `pdbu
-reminder-check` periodically; that command decides whether a notification
-is actually due and shows one with **Back Up Now**, **Remind Me Later**,
-**Open PDBU**, and **Dismiss** actions if so. Notifications are throttled
-(not repeated more than every few hours) even if the timer fires more
-often, and PDBU does not need to be running for this to work.
+cancelled attempt doesn't reset the countdown, and each configured
+destination (drive A, drive B, SSH) is tracked separately, so one drive
+falling behind is caught even while the other keeps backing up on time.
+A `systemd --user` timer (`pdbu-reminder.timer`, installed by
+`install.sh`) runs `pdbu reminder-check` periodically; that command
+decides whether a notification is actually due and shows one with
+**Back Up Now**, **Remind Me Later**, **Open PDBU**, and **Dismiss**
+actions if so. Notifications are throttled (not repeated more than every
+few hours) even if the timer fires more often, and PDBU does not need to
+be running for this to work.
 
 ```bash
 systemctl --user status pdbu-reminder.timer
 pdbu reminder-check          # run the check manually at any time
 ```
+
+Desktop notifications only reach you if you're logged into the desktop
+session when they fire. For a fallback channel (a webhook, or an
+[ntfy.sh](https://ntfy.sh) topic) that still reaches you otherwise:
+
+```bash
+pdbu notifications set-webhook https://ntfy.sh/your-topic --kind ntfy
+pdbu notifications test        # send a test notification through every configured channel
+pdbu notifications status
+pdbu notifications clear       # disable it and forget the stored URL
+```
+
+The URL is stored in the desktop keyring via `secret-tool`, never in
+`config.toml` — it often carries an implicit token (an ntfy topic name, a
+webhook secret path).
 
 ## Inspecting logs
 
@@ -260,8 +278,17 @@ consistency. Any log file from the interrupted run is still available via
 ## Diagnostics
 
 ```bash
-pdbu status --json      # machine-readable dashboard summary
+pdbu doctor              # self-checks: PATH shadowing, notifications,
+                          # reminder timer state, stale locks, per-drive
+                          # backup staleness, config warnings
+pdbu doctor --json        # machine-readable, non-zero exit only on a failed check
+pdbu status --json        # machine-readable dashboard summary
 ```
+
+Run `pdbu doctor` any time something seems off (no reminder ever showed
+up, a drive you thought was current isn't) — it's designed to catch
+exactly the kind of failure that would otherwise go unnoticed until a
+backup is actually needed.
 
 To share a diagnostic report, export your config and recent logs but
 double-check first that no secrets are embedded in custom `extra_rsync_options`

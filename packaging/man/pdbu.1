@@ -59,8 +59,32 @@ Show or edit the TOML configuration file.
 Show or set the backup reminder interval (e.g. \fB7d\fR, \fB24h\fR).
 .TP
 .B reminder\-check
-Check whether a backup is due and show a desktop notification if so. Used
-by the \fBpdbu\-reminder.timer\fR systemd user timer; safe to run manually.
+Check whether a backup is due and show a reminder if so (desktop
+notification and/or the fallback channel, see \fBnotifications\fR below).
+Used by the \fBpdbu\-reminder.timer\fR systemd user timer; safe to run
+manually.
+.TP
+.B notifications status
+Show whether desktop (notify\-send) and fallback notification channels are
+available/configured.
+.TP
+.B notifications set\-webhook \fIURL\fR \fR[\fB\-\-kind\fR {webhook,ntfy}]
+Store \fIURL\fR as the fallback notification destination (a generic
+webhook, or an ntfy.sh\-style topic with \fB\-\-kind ntfy\fR) and enable it.
+The URL is kept in the desktop keyring, never in config.toml.
+.TP
+.B notifications clear
+Disable the fallback channel and forget its stored URL.
+.TP
+.B notifications test
+Send a test notification through every configured channel.
+.TP
+.B doctor \fR[\fB\-\-json\fR]
+Run self\-checks for failures that otherwise fail silently: PATH shadowing
+of the \fBpdbu\fR command, notify\-send/fallback notification availability,
+the systemd reminder timer's actual enabled/active/last\-run state, stale
+operation locks, configuration warnings, and per\-destination backup
+staleness. Exits non\-zero only if a check fails outright.
 .SH EXIT STATUS
 .TP
 .B 0

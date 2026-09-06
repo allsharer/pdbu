@@ -95,6 +95,7 @@ class DashboardStatus:
         drive_statuses: dict[str, devices.DriveStatus],
         ssh_configured: bool,
         recent_operations: list[history.OperationRecord],
+        destination_schedules: dict[str, "scheduler.ScheduleStatus"] | None = None,
     ):
         self.last_backup = last_backup
         self.schedule = schedule
@@ -102,6 +103,10 @@ class DashboardStatus:
         self.drive_statuses = drive_statuses
         self.ssh_configured = ssh_configured
         self.recent_operations = recent_operations
+        # Per-destination (drive_a/drive_b/ssh) schedule, so a destination
+        # that's gone stale is visible even while another keeps succeeding
+        # on schedule and keeps `schedule` above looking healthy.
+        self.destination_schedules = destination_schedules or {}
 
 
 class PdbuService:
@@ -125,10 +130,11 @@ class PdbuService:
 
     def dashboard_status(self) -> DashboardStatus:
         last = self.history.last_successful_backup()
+        state = scheduler.load_state()
         sched = scheduler.compute_schedule(
             self.cfg.reminders,
-            last.end_time if last else None,
-            state=scheduler.load_state(),
+            self.worst_case_last_backup(),
+            state=state,
         )
         recommended = devices.recommend_next_drive(last.mode if last else None)
         return DashboardStatus(
@@ -138,7 +144,64 @@ class PdbuService:
             drive_statuses=self.drive_statuses(),
             ssh_configured=self.cfg.ssh.enabled,
             recent_operations=self.history.list(limit=10),
+            destination_schedules=self.per_destination_schedules(state=state),
         )
+
+    def _configured_destinations(self) -> list[str]:
+        """Destination keys ("drive_a"/"drive_b"/"ssh") worth tracking a schedule for.
+
+        A drive with no UUID configured yet has nothing to be overdue
+        about, so it's left out rather than reported as "never backed up".
+        """
+        keys = []
+        for key in ("drive_a", "drive_b"):
+            drive_cfg = _drive_config(self.cfg, key)
+            if drive_cfg.luks_uuid or drive_cfg.filesystem_uuid:
+                keys.append(key)
+        if self.cfg.ssh.enabled:
+            keys.append("ssh")
+        return keys
+
+    def per_destination_schedules(
+        self, *, state: "scheduler.ReminderState | None" = None
+    ) -> dict[str, "scheduler.ScheduleStatus"]:
+        """Reminder schedule computed separately for each configured destination.
+
+        ``dashboard_status().schedule`` only reflects the single most
+        recent successful backup across *all* destinations, so one drive
+        can go unbacked-up for months while the other keeps it looking
+        healthy. This gives each destination its own overdue/next-due
+        answer using the same interval config and snooze state.
+        """
+        state = state if state is not None else scheduler.load_state()
+        schedules = {}
+        for key in self._configured_destinations():
+            last = self.history.last_successful_backup(mode=key)
+            schedules[key] = scheduler.compute_schedule(
+                self.cfg.reminders, last.end_time if last else None, state=state
+            )
+        return schedules
+
+    def worst_case_last_backup(self) -> float | None:
+        """The "last successful backup" timestamp to drive the overall reminder.
+
+        Deliberately the *earliest* of each configured destination's own
+        last success (not the most recent success across all of them):
+        otherwise a healthy drive_a masks a drive_b that hasn't been
+        backed up in weeks. Falls back to the plain global last-success
+        lookup when no destination is configured yet (fresh install).
+        """
+        keys = self._configured_destinations()
+        if not keys:
+            last = self.history.last_successful_backup()
+            return last.end_time if last else None
+        timestamps = []
+        for key in keys:
+            last = self.history.last_successful_backup(mode=key)
+            if last is None:
+                return None  # at least one configured destination has never succeeded
+            timestamps.append(last.end_time)
+        return min(timestamps)
 
     # -- drive preparation ---------------------------------------------
 

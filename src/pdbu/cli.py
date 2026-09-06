@@ -18,6 +18,7 @@ import click
 from pdbu import (
     config as config_mod,
     devices,
+    doctor as doctor_mod,
     history as history_mod,
     luks,
     notifications,
@@ -251,6 +252,14 @@ def status(clictx: CliContext, as_json: bool):
                 }
                 for key, s in dash.drive_statuses.items()
             },
+            "destination_schedules": {
+                key: {
+                    "last_successful_backup": s.last_successful_backup,
+                    "next_due_at": s.next_due_at,
+                    "overdue": s.overdue,
+                }
+                for key, s in dash.destination_schedules.items()
+            },
         }
         click.echo(json.dumps(data, indent=2))
         return
@@ -272,6 +281,14 @@ def status(clictx: CliContext, as_json: bool):
             state = "locked" if s.locked else ("mounted" if s.mounted else "unlocked, not mounted")
         click.echo(f"{s.label} ({key}): {state}")
     click.echo(f"SSH backup configured: {'yes' if dash.ssh_configured else 'no'}")
+    if dash.destination_schedules:
+        click.echo()
+        click.echo("Per-destination backup status:")
+        for key, s in dash.destination_schedules.items():
+            drive_cfg = getattr(svc.cfg, key, None)
+            label = drive_cfg.name if drive_cfg is not None else "SSH backup"
+            state = "OVERDUE" if s.overdue else "on schedule"
+            click.echo(f"  {label}: last success {_format_ago(s.last_successful_backup)} ({state})")
     if dash.recent_operations:
         click.echo()
         click.echo("Recent operations:")
@@ -363,6 +380,17 @@ def backup(clictx: CliContext, drive_a: bool, drive_b: bool, use_ssh: bool, dry_
         click.echo(f"Duration: {_format_duration(record.duration_seconds)}")
         if record.errors:
             echo_err(f"{len(record.errors)} error line(s); see 'pdbu logs {record.operation_id}'")
+
+    if (
+        record.result != "success"
+        and svc.cfg.notifications.fallback_enabled
+        and svc.cfg.notifications.fallback_on_backup_failure
+    ):
+        notifications.send_fallback(
+            "PDBU: Backup failed",
+            f"Backup to {dest.kind} ended in '{record.result}'. See 'pdbu logs {record.operation_id}'.",
+            svc.cfg.notifications,
+        )
 
     svc.close()
     sys.exit(EXIT_OK if record.result == "success" else EXIT_ERROR)
@@ -729,40 +757,68 @@ def schedule(clictx: CliContext, interval_str: str | None):
 # reminder-check (invoked periodically by the systemd user timer)
 # ---------------------------------------------------------------------------
 
+def _reminder_body(svc: service_mod.PdbuService, sched: scheduler.ScheduleStatus) -> str:
+    if sched.last_successful_backup is None:
+        return "No backup has been completed yet."
+
+    per_dest = svc.per_destination_schedules()
+    overdue = [key for key, s in per_dest.items() if s.overdue]
+    if overdue and len(overdue) < len(per_dest):
+        # Only some destinations are behind -- name them, since a global
+        # "last backup" timestamp would otherwise hide that drive_a is
+        # fine while drive_b hasn't been touched in weeks.
+        names = ", ".join(doctor_mod.destination_label(svc.cfg, key) for key in overdue)
+        ages = ", ".join(
+            f"{doctor_mod.destination_label(svc.cfg, key)}: {_format_ago(per_dest[key].last_successful_backup)}"
+            for key in overdue
+        )
+        return f"{names} overdue for backup ({ages})."
+    return f"It has been {_format_ago(sched.last_successful_backup)} since your last successful backup."
+
+
 @cli.command("reminder-check")
 @pass_ctx
 def reminder_check(clictx: CliContext):
-    """Check whether a backup is due and show a desktop reminder if so.
+    """Check whether a backup is due and show a reminder if so.
 
     This is what packaging/systemd/pdbu-reminder.timer invokes. It is
     safe to run at any time: it only shows a notification, throttled to
     avoid repeats, and never runs a backup by itself.
+
+    Two channels can carry the reminder: a desktop notify-send popup
+    (only reaches someone logged into the desktop session right now),
+    and an optional fallback webhook/ntfy channel (see 'pdbu
+    notifications') for when nobody is at the machine. Either, both, or
+    neither may be available/configured; whichever succeeds throttles
+    the next repeat.
     """
     cfg = clictx.cfg
     if not cfg.reminders.notifications_enabled:
         return
     svc = clictx.service()
-    last = svc.history.last_successful_backup()
     state = scheduler.load_state()
-    sched = scheduler.compute_schedule(cfg.reminders, last.end_time if last else None, state=state)
+    sched = scheduler.compute_schedule(cfg.reminders, svc.worst_case_last_backup(), state=state)
 
     if not scheduler.should_renotify(sched, state):
         svc.close()
         return
 
-    if not notifications.available():
-        if not clictx.quiet:
-            echo_warn("notify-send is not available; cannot show a reminder notification.")
-        svc.close()
-        return
+    body = _reminder_body(svc, sched)
 
-    body = (
-        "No backup has been completed yet."
-        if sched.last_successful_backup is None
-        else f"It has been {_format_ago(sched.last_successful_backup)} since your last successful backup."
-    )
-    action = notifications.send_reminder_notification(body)
-    scheduler.mark_notified()
+    action = None
+    notified = False
+    if notifications.available():
+        action = notifications.send_reminder_notification(body)
+        notified = True
+    elif not clictx.quiet:
+        echo_warn("notify-send is not available; cannot show a desktop reminder notification.")
+
+    if cfg.notifications.fallback_enabled and cfg.notifications.fallback_on_overdue:
+        if notifications.send_fallback("PDBU: Backup reminder", body, cfg.notifications):
+            notified = True
+
+    if notified:
+        scheduler.mark_notified()
 
     if action in ("backup", "open"):
         try:
@@ -773,6 +829,143 @@ def reminder_check(clictx: CliContext):
         scheduler.snooze(cfg.reminders)
 
     svc.close()
+
+
+# ---------------------------------------------------------------------------
+# notifications (fallback channel configuration)
+# ---------------------------------------------------------------------------
+
+@cli.group("notifications")
+def notifications_group():
+    """Configure the non-desktop fallback notification channel."""
+
+
+@notifications_group.command("status")
+@pass_ctx
+def notifications_status(clictx: CliContext):
+    """Show desktop and fallback notification channel status."""
+    cfg = clictx.cfg
+    click.echo(f"Desktop (notify-send): {'available' if notifications.available() else 'not available'}")
+    if cfg.notifications.fallback_enabled:
+        configured = notifications.fallback_configured()
+        click.echo(f"Fallback channel: enabled, kind={cfg.notifications.fallback_kind}, "
+                   f"url {'configured' if configured else 'MISSING'}")
+    else:
+        click.echo("Fallback channel: disabled")
+
+
+@notifications_group.command("set-webhook")
+@click.argument("url")
+@click.option(
+    "--kind", type=click.Choice(["webhook", "ntfy"]), default="webhook", show_default=True,
+    help="'webhook' POSTs a JSON body; 'ntfy' POSTs plain text to an ntfy.sh-style topic URL.",
+)
+@pass_ctx
+def notifications_set_webhook(clictx: CliContext, url: str, kind: str):
+    """Store URL as the fallback notification destination and enable it."""
+    try:
+        secrets_store.store(
+            notifications.FALLBACK_URL_SECRET_KEY, url, label="PDBU fallback notification URL"
+        )
+    except secrets_store.SecretStoreUnavailable as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    cfg = clictx.cfg
+    cfg.notifications.fallback_enabled = True
+    cfg.notifications.fallback_kind = kind
+    config_mod.save(cfg)
+    click.echo(f"Fallback notifications enabled ({kind}). Run 'pdbu notifications test' to verify.")
+
+
+@notifications_group.command("clear")
+@pass_ctx
+def notifications_clear(clictx: CliContext):
+    """Disable the fallback channel and forget its stored URL."""
+    secrets_store.clear(notifications.FALLBACK_URL_SECRET_KEY)
+    cfg = clictx.cfg
+    cfg.notifications.fallback_enabled = False
+    config_mod.save(cfg)
+    click.echo("Fallback notifications disabled and URL forgotten.")
+
+
+@notifications_group.command("test")
+@pass_ctx
+def notifications_test(clictx: CliContext):
+    """Send a test notification through every configured channel."""
+    cfg = clictx.cfg
+    sent_any = False
+    if notifications.available():
+        notifications.notify("PDBU test", "This is a test notification from 'pdbu notifications test'.")
+        click.echo("Sent desktop notification.")
+        sent_any = True
+    else:
+        echo_warn("Desktop notifications unavailable (notify-send not found).")
+
+    if cfg.notifications.fallback_enabled:
+        ok = notifications.send_fallback(
+            "PDBU test", "This is a test notification from 'pdbu notifications test'.", cfg.notifications
+        )
+        if ok:
+            click.echo("Sent fallback notification.")
+            sent_any = True
+        else:
+            echo_err("Fallback notification failed; see logs.")
+    else:
+        click.echo("Fallback channel is disabled; nothing to test there.")
+
+    if not sent_any:
+        sys.exit(EXIT_ERROR)
+
+
+# ---------------------------------------------------------------------------
+# doctor
+# ---------------------------------------------------------------------------
+
+@cli.command()
+@click.option("--json", "as_json", is_flag=True, help="Output machine-readable JSON.")
+@pass_ctx
+def doctor(clictx: CliContext, as_json: bool):
+    """Run self-checks for exactly the kind of failure that fails silently.
+
+    Checks PATH shadowing, notify-send/fallback notification availability,
+    the systemd reminder timer's actual state, stale operation locks,
+    configuration warnings, and per-destination backup staleness. Safe to
+    run at any time; never modifies anything.
+    """
+    checks = doctor_mod.run_config_independent_checks()
+
+    cfg = None
+    try:
+        cfg = config_mod.load()
+    except config_mod.ConfigError as exc:
+        checks.append(doctor_mod.DoctorCheck("Configuration", doctor_mod.STATUS_FAIL, str(exc)))
+
+    if cfg is not None:
+        try:
+            svc = service_mod.PdbuService(cfg)
+        except Exception as exc:  # noqa: BLE001 - report, don't crash the whole report
+            checks.append(doctor_mod.DoctorCheck("History database", doctor_mod.STATUS_FAIL, str(exc)))
+        else:
+            checks.extend(doctor_mod.run_config_dependent_checks(cfg, svc))
+            svc.close()
+
+    if as_json:
+        click.echo(json.dumps([c.__dict__ for c in checks], indent=2))
+    else:
+        click.echo("PDBU Doctor")
+        click.echo("-----------")
+        colors = {doctor_mod.STATUS_OK: "green", doctor_mod.STATUS_WARN: "yellow", doctor_mod.STATUS_FAIL: "red"}
+        for c in checks:
+            tag = click.style(f"[{c.status.upper():4s}]", fg=colors[c.status])
+            click.echo(f"{tag} {c.name}: {c.message}")
+        counts = {s: sum(1 for c in checks if c.status == s) for s in (doctor_mod.STATUS_OK, doctor_mod.STATUS_WARN, doctor_mod.STATUS_FAIL)}
+        click.echo()
+        click.echo(
+            f"{len(checks)} check(s): {counts[doctor_mod.STATUS_OK]} ok, "
+            f"{counts[doctor_mod.STATUS_WARN]} warning(s), {counts[doctor_mod.STATUS_FAIL]} failure(s)"
+        )
+
+    sys.exit(EXIT_ERROR if doctor_mod.worst_status(checks) == doctor_mod.STATUS_FAIL else EXIT_OK)
 
 
 def main() -> None:

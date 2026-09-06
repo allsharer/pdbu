@@ -8,13 +8,14 @@ redirected into tmp_path so nothing touches the real ~/.config/pdbu.
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
 from pdbu import cli as cli_mod
-from pdbu import config, devices, service
+from pdbu import config, devices, history, service
 
 
 @pytest.fixture
@@ -78,6 +79,37 @@ def test_backup_and_verify_and_history(cli_env, runner):
     records = json.loads(history_result.output)
     assert records[0]["result"] == "success"
     assert records[0]["mode"] == "drive_a"
+
+
+def test_backup_failure_triggers_fallback_notification(cli_env, runner, monkeypatch):
+    sent = {}
+    monkeypatch.setattr(
+        cli_mod.notifications, "send_fallback",
+        lambda title, body, ncfg: sent.setdefault("title", title) or sent.setdefault("body", body) or True,
+    )
+
+    cfg = config.load()
+    cfg.notifications.fallback_enabled = True
+    cfg.backup.extra_rsync_options = ["--this-option-does-not-exist"]
+    config.save(cfg)
+
+    result = runner.invoke(cli_mod.cli, ["-q", "backup", "--drive-a"])
+    assert result.exit_code == cli_mod.EXIT_ERROR
+    assert sent.get("title") == "PDBU: Backup failed"
+
+
+def test_backup_success_does_not_trigger_fallback_notification(cli_env, runner, monkeypatch):
+    sent = {}
+    monkeypatch.setattr(
+        cli_mod.notifications, "send_fallback", lambda title, body, ncfg: sent.setdefault("called", True) or True
+    )
+    cfg = config.load()
+    cfg.notifications.fallback_enabled = True
+    config.save(cfg)
+
+    result = runner.invoke(cli_mod.cli, ["-q", "backup", "--drive-a"])
+    assert result.exit_code == cli_mod.EXIT_OK
+    assert "called" not in sent
 
 
 def test_backup_writes_operation_log(cli_env, runner):
@@ -165,3 +197,128 @@ def test_delete_confirmed_with_yes_flag(cli_env, runner):
     result = runner.invoke(cli_mod.cli, ["-y", "backup", "--drive-a"])
     assert result.exit_code == cli_mod.EXIT_OK
     assert not (cli_env["backup_root"] / "doc.txt").exists()
+
+
+# ---------------------------------------------------------------------------
+# doctor
+# ---------------------------------------------------------------------------
+
+def test_doctor_runs_and_reports_json(cli_env, runner):
+    result = runner.invoke(cli_mod.cli, ["doctor", "--json"])
+    assert result.exit_code in (cli_mod.EXIT_OK, cli_mod.EXIT_ERROR)
+    payload = json.loads(result.output)
+    assert isinstance(payload, list)
+    assert any(c["name"] == "PATH" for c in payload)
+    assert all(c["status"] in ("ok", "warn", "fail") for c in payload)
+
+
+def test_doctor_flags_stale_configured_drive(cli_env, runner):
+    # drive_a (from cli_env) gets a fresh backup below; drive_b is given a
+    # UUID and a 30-day-old success, so it alone should come back stale.
+    cfg = config.load()
+    cfg.drive_b.filesystem_uuid = "FAKE-FS-UUID-B"
+    cfg.reminders.interval_days = 1
+    config.save(cfg)
+
+    runner.invoke(cli_mod.cli, ["-q", "backup", "--drive-a"])
+
+    svc = service.PdbuService(config.load())
+    svc.history.save(history.OperationRecord(
+        operation_id=history.new_operation_id(), operation_type="backup", mode="drive_b",
+        source="/home/user", destination="/dest", result="success",
+        end_time=time.time() - 30 * 86400,
+    ))
+    svc.close()
+
+    result = runner.invoke(cli_mod.cli, ["doctor", "--json"])
+    payload = json.loads(result.output)
+    by_name = {c["name"]: c for c in payload}
+    assert by_name["Destination: Backup Drive B"]["status"] == "warn"
+    assert by_name["Destination: Backup Drive A"]["status"] == "ok"
+
+
+# ---------------------------------------------------------------------------
+# notifications (fallback channel)
+# ---------------------------------------------------------------------------
+
+def test_notifications_status_shows_disabled_by_default(cli_env, runner):
+    result = runner.invoke(cli_mod.cli, ["notifications", "status"])
+    assert result.exit_code == cli_mod.EXIT_OK
+    assert "disabled" in result.output
+
+
+def test_notifications_set_webhook_enables_and_stores(cli_env, runner, monkeypatch):
+    stored = {}
+    monkeypatch.setattr(cli_mod.secrets_store, "store", lambda key, secret, label: stored.__setitem__(key, secret))
+    monkeypatch.setattr(cli_mod.secrets_store, "lookup", lambda key: stored.get(key))
+    monkeypatch.setattr(cli_mod.secrets_store, "clear", lambda key: stored.pop(key, None))
+
+    result = runner.invoke(
+        cli_mod.cli, ["notifications", "set-webhook", "https://example.invalid/hook", "--kind", "ntfy"]
+    )
+    assert result.exit_code == cli_mod.EXIT_OK
+
+    cfg = config.load()
+    assert cfg.notifications.fallback_enabled is True
+    assert cfg.notifications.fallback_kind == "ntfy"
+    assert stored[cli_mod.notifications.FALLBACK_URL_SECRET_KEY] == "https://example.invalid/hook"
+
+    status_result = runner.invoke(cli_mod.cli, ["notifications", "status"])
+    assert "configured" in status_result.output
+
+    clear_result = runner.invoke(cli_mod.cli, ["notifications", "clear"])
+    assert clear_result.exit_code == cli_mod.EXIT_OK
+    assert config.load().notifications.fallback_enabled is False
+    assert cli_mod.notifications.FALLBACK_URL_SECRET_KEY not in stored
+
+
+def test_notifications_test_reports_each_channel(cli_env, runner, monkeypatch):
+    monkeypatch.setattr(cli_mod.notifications, "available", lambda: False)
+    monkeypatch.setattr(cli_mod.notifications, "send_fallback", lambda title, body, ncfg: True)
+    cfg = config.load()
+    cfg.notifications.fallback_enabled = True
+    config.save(cfg)
+
+    result = runner.invoke(cli_mod.cli, ["notifications", "test"])
+    assert result.exit_code == cli_mod.EXIT_OK
+    assert "fallback" in result.output.lower()
+
+
+def test_notifications_test_fails_when_nothing_available(cli_env, runner, monkeypatch):
+    monkeypatch.setattr(cli_mod.notifications, "available", lambda: False)
+    result = runner.invoke(cli_mod.cli, ["notifications", "test"])
+    assert result.exit_code == cli_mod.EXIT_ERROR
+
+
+# ---------------------------------------------------------------------------
+# reminder-check (per-destination staleness + fallback channel)
+# ---------------------------------------------------------------------------
+
+def test_reminder_check_names_the_stale_destination_in_fallback_body(cli_env, runner, monkeypatch):
+    monkeypatch.setattr(cli_mod.notifications, "available", lambda: False)
+    sent = {}
+    monkeypatch.setattr(
+        cli_mod.notifications, "send_fallback",
+        lambda title, body, ncfg: sent.setdefault("body", body) or True,
+    )
+
+    cfg = config.load()
+    cfg.drive_b.filesystem_uuid = "FAKE-FS-UUID-B"
+    cfg.reminders.interval_days = 1
+    cfg.notifications.fallback_enabled = True
+    config.save(cfg)
+
+    runner.invoke(cli_mod.cli, ["-q", "backup", "--drive-a"])  # drive_a: fresh
+
+    svc = service.PdbuService(config.load())
+    svc.history.save(history.OperationRecord(  # drive_b: 30 days stale
+        operation_id=history.new_operation_id(), operation_type="backup", mode="drive_b",
+        source="/home/user", destination="/dest", result="success",
+        end_time=time.time() - 30 * 86400,
+    ))
+    svc.close()
+
+    result = runner.invoke(cli_mod.cli, ["reminder-check"])
+    assert result.exit_code == cli_mod.EXIT_OK
+    assert "Backup Drive B" in sent.get("body", "")
+    assert "Backup Drive A" not in sent.get("body", "")

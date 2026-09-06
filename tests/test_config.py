@@ -92,3 +92,34 @@ def test_ensure_default_config_creates_file(xdg_env):
     config.save(cfg, path)
     config.ensure_default_config()
     assert config.load(path).reminders.interval_days == 30
+
+
+def test_notifications_defaults_disabled():
+    cfg = config.default_config()
+    assert cfg.notifications.fallback_enabled is False
+    assert cfg.notifications.fallback_kind == "webhook"
+
+
+def test_notifications_invalid_kind_rejected():
+    cfg = config.default_config()
+    cfg.notifications.fallback_kind = "carrier-pigeon"
+    with pytest.raises(config.ConfigError):
+        config.validate(cfg)
+
+
+def test_notifications_non_positive_timeout_rejected():
+    cfg = config.default_config()
+    cfg.notifications.fallback_timeout_seconds = 0
+    with pytest.raises(config.ConfigError):
+        config.validate(cfg)
+
+
+def test_notifications_round_trip(tmp_path):
+    cfg = config.default_config()
+    cfg.notifications.fallback_enabled = True
+    cfg.notifications.fallback_kind = "ntfy"
+    path = tmp_path / "config.toml"
+    config.save(cfg, path)
+    loaded = config.load(path)
+    assert loaded.notifications.fallback_enabled is True
+    assert loaded.notifications.fallback_kind == "ntfy"
