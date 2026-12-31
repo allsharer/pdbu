@@ -31,6 +31,29 @@ this number is unexpectedly large, check that `source.home_directory` in
 config still points at the right place, and that no exclusion pattern
 changed in a way that makes previously-backed-up files look "removed."
 
+PDBU refuses outright, even with `--yes`, when more than
+`backup.max_delete_percent` of the backup would go. If that really is
+intended, add `--allow-large-delete`.
+
+## A backup ends as "partial"
+
+Something was not saved, so the machine stays overdue. The command lists the
+first problems and `pdbu logs <operation-id>` lists all. Usual causes:
+
+- **"the helper isn't installed there"**: run `pdbu machines
+  install-collector NAME`.
+- **"this drive is not encrypted"**: system data only goes to LUKS drives.
+- **"Permission denied" on files in a home folder**: they belong to another
+  user. Change their owner or exclude them.
+- **"NOT saved: database/..."**: the message after it comes from the database.
+
+## "Could not reach NAME"
+
+`pdbu machines test NAME` shows each address and its error. PDBU never answers
+SSH questions, so `ssh USER@ADDRESS` must work with a key and without asking
+anything. Connect once by hand to accept a new address's host key. If the key
+*changed*, make sure it's still the same computer first.
+
 ## PDBU says a previous operation didn't finish cleanly
 
 A prior backup/restore was interrupted (crash, power loss, forced kill)

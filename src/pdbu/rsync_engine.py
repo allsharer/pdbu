@@ -28,6 +28,8 @@ class SSHOptions:
     host_alias: str = ""
     strict_host_key_checking: bool = True
     connect_timeout_seconds: int = 10
+    # Never wait for a password or question, and give up on a dead connection.
+    batch_mode: bool = False
 
     @property
     def connect_target(self) -> str:
@@ -58,6 +60,8 @@ def build_ssh_command_tokens(ssh: SSHOptions) -> list[str]:
         tokens += ["-o", "StrictHostKeyChecking=yes"]
     else:
         tokens += ["-o", "StrictHostKeyChecking=accept-new"]
+    if ssh.batch_mode:
+        tokens += ["-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=6"]
     return tokens
 
 
@@ -126,6 +130,7 @@ def build_rsync_command(
         cmd += ["-e", build_ssh_dash_e_value(ssh)]
     if files_from is not None:
         cmd.append(f"--files-from={files_from}")
+        cmd.append("-r")  # --files-from cancels the recursion in -a; without this, folders restore empty
         mirror_trailing_slash = True
     cmd.extend(options.extra_options)
 
@@ -347,7 +352,9 @@ def run_dry_run(
         files_from=files_from,
     )
     procutil.require("rsync")
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, shell=False)
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, errors="replace", timeout=timeout, shell=False
+    )
     result = RunResult(args=cmd, returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
     report = parse_dry_run_output(proc.stdout, proc.stderr)
     return result, report
@@ -389,6 +396,7 @@ def run_live(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        errors="replace",  # a file name that isn't UTF-8 must not stop a backup
         bufsize=1,
         shell=False,
     )
@@ -417,7 +425,11 @@ def run_live(
             process.terminate()
             break
 
-    process.wait(timeout=30 if cancelled else None)
+    try:
+        process.wait(timeout=30 if cancelled else None)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
     stderr_thread.join(timeout=5)
 
     return RunResult(

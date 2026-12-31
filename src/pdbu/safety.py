@@ -254,6 +254,10 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+class OperationInProgress(SafetyError):
+    """Another PDBU operation is running right now."""
+
+
 def acquire_operation_lock(operation_id: str, kind: str, source: str, destination: str) -> None:
     lock_path = _lock_path()
     lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -265,8 +269,30 @@ def acquire_operation_lock(operation_id: str, kind: str, source: str, destinatio
         source=source,
         destination=destination,
     )
-    lock_path.write_text(json.dumps(lock.__dict__), encoding="utf-8")
-    os.chmod(lock_path, 0o600)
+    for _attempt in range(2):
+        try:
+            # O_EXCL makes "check and create" one step, so two backups
+            # started at the same moment can't both get the lock.
+            fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            holder = _read_lock(lock_path)
+            if holder is not None and holder.pid != os.getpid() and _pid_alive(holder.pid):
+                raise OperationInProgress(
+                    [f"Another PDBU {holder.kind} is already running (process {holder.pid}). Wait for it to finish."]
+                ) from None
+            lock_path.unlink(missing_ok=True)
+            continue
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(lock.__dict__))
+        return
+    raise OperationInProgress(["Another PDBU operation has just started. Wait for it to finish."])
+
+
+def _read_lock(lock_path: Path) -> OperationLock | None:
+    try:
+        return OperationLock(**json.loads(lock_path.read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError):
+        return None
 
 
 def release_operation_lock() -> None:

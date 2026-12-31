@@ -224,6 +224,27 @@ def check_destination_staleness(svc) -> list[DoctorCheck]:
     return checks
 
 
+def check_machines(cfg: Config, svc) -> list[DoctorCheck]:
+    """One line per machine that is behind on a drive, or saved without its system data."""
+    checks = []
+    for (name, key), sched in svc.machine_schedules().items():
+        label = f"Machine: {name} on {destination_label(cfg, key)}"
+        if sched.last_successful_backup is None:
+            checks.append(_check(label, STATUS_WARN, "never completely backed up here."))
+        elif sched.overdue:
+            age = (time.time() - sched.last_successful_backup) / 86400
+            checks.append(_check(label, STATUS_WARN, f"overdue, last complete backup {age:.1f} day(s) ago."))
+        else:
+            checks.append(_check(label, STATUS_OK, "up to date."))
+    for name in svc.default_machines():
+        if not svc.machine(name).cfg.include_system:
+            checks.append(_check(
+                f"System data: {name}", STATUS_WARN,
+                "databases and system settings are not backed up for this machine (see 'pdbu machines').",
+            ))
+    return checks
+
+
 def destination_label(cfg: Config, key: str) -> str:
     if key == "drive_a":
         return cfg.drive_a.name
@@ -238,4 +259,5 @@ def run_config_dependent_checks(cfg: Config, svc) -> list[DoctorCheck]:
     checks = [check_fallback_notifications(cfg)]
     checks.extend(check_config_warnings(cfg))
     checks.extend(check_destination_staleness(svc))
+    checks.extend(check_machines(cfg, svc))
     return checks

@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import logging
 import os
-import socket
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable
 
-from pdbu import devices, history, logging_setup, luks, restore, rsync_engine, safety, scheduler, ssh_backend
+from pdbu import (
+    devices, history, logging_setup, luks, machines, procutil, restore, rsync_engine, safety, scheduler,
+    ssh_backend, system_data,
+)
 from pdbu.config import Config, DriveConfig
 from pdbu.rsync_engine import ProgressEvent, RsyncOptions, SSHOptions
 
@@ -43,6 +46,8 @@ class DestinationSpec:
     ssh: SSHOptions | None = None
     drive_status: devices.DriveStatus | None = None
     destination_identity: str = ""
+    machine: str = ""  # "" = this machine
+    system_path: str | None = None  # where system snapshots go; None = not possible here
 
 
 def ssh_options_from_config(cfg: Config) -> SSHOptions:
@@ -72,10 +77,10 @@ def backup_hostname() -> str:
     (``<mount>/<backup_subdir>/<hostname>/``) instead of only ever
     supporting a single source machine per drive.
     """
-    return socket.gethostname().split(".")[0]
+    return machines.local_hostname()
 
 
-def local_backup_dir(mountpoint: str, drive_cfg: DriveConfig) -> str:
+def local_backup_dir(mountpoint: str, drive_cfg: DriveConfig, machine: str | None = None) -> str:
     """Where backups for this drive actually live under its mount point.
 
     Empty ``backup_subdir`` opts back out into mirroring the mount point
@@ -83,7 +88,7 @@ def local_backup_dir(mountpoint: str, drive_cfg: DriveConfig) -> str:
     """
     if not drive_cfg.backup_subdir:
         return mountpoint
-    return os.path.join(mountpoint, drive_cfg.backup_subdir, backup_hostname())
+    return os.path.join(mountpoint, drive_cfg.backup_subdir, machine or backup_hostname())
 
 
 class DashboardStatus:
@@ -115,9 +120,65 @@ class PdbuService:
     def __init__(self, cfg: Config, history_store: history.HistoryStore | None = None):
         self.cfg = cfg
         self.history = history_store or history.HistoryStore()
+        self.history.assign_machines(self._machine_from_destination)
+        try:
+            self.local_name = machines.local_machine(cfg).name
+        except machines.MachineError as exc:
+            raise ServiceError(str(exc)) from exc
 
     def close(self) -> None:
         self.history.close()
+
+    # -- machines -----------------------------------------------------
+
+    def _machine_from_destination(self, destination: str) -> str | None:
+        parent, name = os.path.split((destination or "").rstrip("/"))
+        subdirs = {d.backup_subdir for d in (self.cfg.drive_a, self.cfg.drive_b) if d.backup_subdir}
+        return name if name and os.path.basename(parent) in subdirs else None
+
+    def machine(self, name: str = "") -> machines.Machine:
+        try:
+            return machines.all_machines(self.cfg)[name or self.local_name]
+        except KeyError:
+            raise ServiceError(f"Unknown machine: {name}. 'pdbu machines' lists them.") from None
+
+    def default_machines(self) -> list[str]:
+        try:
+            return machines.default_selection(self.cfg)
+        except machines.MachineError as exc:
+            raise ServiceError(str(exc)) from exc
+
+    def last_success(self, machine: str, mode: str) -> float | None:
+        last = self.history.last_successful_backup(mode, machine=machine, local_machine=self.local_name)
+        return last.end_time if last else None
+
+    def destinations_for(self, machine: str) -> list[str]:
+        """Configured destinations that are meant to hold this machine."""
+        target = self.machine(machine)
+        return [
+            key for key in self._configured_destinations()
+            if (target.is_local if key == "ssh" else not target.cfg.drives or key in target.cfg.drives)
+        ]
+
+    def machine_schedules(self, *, state=None) -> dict[tuple[str, str], "scheduler.ScheduleStatus"]:
+        """Schedule of each (machine, destination) pair a normal backup covers."""
+        state = state if state is not None else scheduler.load_state()
+        return {
+            (name, key): scheduler.compute_schedule(self.cfg.reminders, self.last_success(name, key), state=state)
+            for name in self.default_machines()
+            for key in self.destinations_for(name)
+        }
+
+    def choose_drive(self, machine: str) -> str:
+        """The connected drive that has gone longest without this machine."""
+        target = self.machine(machine)
+        allowed = target.cfg.drives or ["drive_a", "drive_b"]
+        statuses = self.drive_statuses()
+        connected = [key for key in allowed if statuses[key].connected]
+        if not connected:
+            names = " or ".join(_drive_config(self.cfg, key).name for key in allowed)
+            raise ServiceError(f"{names} is not connected. Plug it in and try again.")
+        return min(connected, key=lambda key: self.last_success(target.name, key) or 0)
 
     # -- status -------------------------------------------------------
 
@@ -176,9 +237,12 @@ class PdbuService:
         state = state if state is not None else scheduler.load_state()
         schedules = {}
         for key in self._configured_destinations():
-            last = self.history.last_successful_backup(mode=key)
+            covered = [name for name in self.default_machines() if key in self.destinations_for(name)]
+            if not covered:
+                continue
+            times = [self.last_success(name, key) for name in covered]
             schedules[key] = scheduler.compute_schedule(
-                self.cfg.reminders, last.end_time if last else None, state=state
+                self.cfg.reminders, None if None in times else min(times), state=state
             )
         return schedules
 
@@ -197,11 +261,14 @@ class PdbuService:
             return last.end_time if last else None
         timestamps = []
         for key in keys:
-            last = self.history.last_successful_backup(mode=key)
-            if last is None:
-                return None  # at least one configured destination has never succeeded
-            timestamps.append(last.end_time)
-        return min(timestamps)
+            for name in self.default_machines():
+                if key not in self.destinations_for(name):
+                    continue
+                last = self.last_success(name, key)
+                if last is None:
+                    return None  # this machine has never been saved there
+                timestamps.append(last)
+        return min(timestamps) if timestamps else None
 
     # -- drive preparation ---------------------------------------------
 
@@ -250,8 +317,20 @@ class PdbuService:
         except luks.LuksError as exc:
             raise ServiceError(f"Could not unmount {drive_cfg.name}: {exc}") from exc
 
-    def prepare_local_destination(self, drive_key: str) -> DestinationSpec:
+    def prepare_local_destination(
+        self, drive_key: str, machine: str = "", *, for_reading: bool = False
+    ) -> DestinationSpec:
+        """Check the drive and return this machine's place on it.
+
+        ``for_reading`` (restore, verify) requires an existing backup: an
+        empty folder created on the spot must never pass for one.
+        """
         drive_cfg = _drive_config(self.cfg, drive_key)
+        target = self.machine(machine)
+        if target.cfg.drives and drive_key not in target.cfg.drives and not for_reading:
+            raise ServiceError(f"{target.name} is not set to be backed up to {drive_cfg.name}")
+        if not target.is_local and not drive_cfg.backup_subdir:
+            raise ServiceError(f"{drive_cfg.name} needs a backup_subdir before it can hold several machines")
         status = self.drive_statuses()[drive_key]
 
         if not status.connected:
@@ -269,8 +348,11 @@ class PdbuService:
         if blocking:
             raise ServiceError("; ".join(blocking))
 
-        local_path = local_backup_dir(status.mountpoint, drive_cfg)
-        if local_path != status.mountpoint:
+        local_path = local_backup_dir(status.mountpoint, drive_cfg, target.name)
+        if for_reading:
+            if target.cfg.include_home and not (os.path.isdir(local_path) and os.listdir(local_path)):
+                raise ServiceError(f"{drive_cfg.name} holds no backup of {target.name} (looked in {local_path})")
+        elif local_path != status.mountpoint:
             try:
                 os.makedirs(local_path, exist_ok=True)
             except OSError as exc:
@@ -283,6 +365,11 @@ class PdbuService:
             local_path=local_path,
             drive_status=status,
             destination_identity=status.filesystem_uuid or drive_cfg.filesystem_uuid,
+            machine=target.name,
+            system_path=(
+                os.path.join(status.mountpoint, drive_cfg.backup_subdir, system_data.FOLDER, target.name)
+                if drive_cfg.backup_subdir else None
+            ),
         )
 
     def prepare_ssh_destination(self) -> DestinationSpec:
@@ -290,6 +377,13 @@ class PdbuService:
             raise ServiceError("SSH backup is not enabled in configuration")
         ssh_opts = ssh_options_from_config(self.cfg)
         identity = ssh_opts.connect_target
+        mount = self.cfg.ssh.required_mount
+        if mount:
+            check = procutil.run(machines.command_for(ssh_opts, ["mountpoint", "-q", mount]), timeout=60)
+            if not check.ok:
+                raise ServiceError(
+                    f"No drive is mounted at {mount} on {identity}, so nothing was backed up. {check.stderr.strip()}".strip()
+                )
         return DestinationSpec(
             kind="ssh",
             local_path=self.cfg.ssh.destination,
@@ -309,7 +403,7 @@ class PdbuService:
 
     # -- backup ----------------------------------------------------------
 
-    def _rsync_options(self) -> RsyncOptions:
+    def _rsync_options(self, target: machines.Machine | None = None) -> RsyncOptions:
         return RsyncOptions(
             delete=self.cfg.backup.delete_removed_files,
             preserve_acls=self.cfg.backup.preserve_acls,
@@ -317,23 +411,54 @@ class PdbuService:
             preserve_hard_links=self.cfg.backup.preserve_hard_links,
             numeric_ids=self.cfg.backup.numeric_ids,
             bandwidth_limit_kbps=self.cfg.backup.bandwidth_limit_kbps,
-            exclusions=self.cfg.exclusions.active_patterns(),
+            exclusions=self.cfg.exclusions.active_patterns() + (list(target.cfg.exclude) if target else []),
             extra_options=list(self.cfg.backup.extra_rsync_options),
         )
 
     def check_stale_lock(self) -> safety.OperationLock | None:
         return safety.read_stale_lock()
 
-    def dry_run_backup(self, dest: DestinationSpec):
-        source = self.cfg.source.home_directory
-        report = safety.validate_backup_paths(
-            source, dest.local_path, require_dest_exists=dest.ssh is None
+    def _connect(self, target: machines.Machine) -> SSHOptions | None:
+        try:
+            return machines.connect(self.cfg, target)
+        except machines.MachineError as exc:
+            raise ServiceError(str(exc)) from exc
+
+    def _check_paths(self, target: machines.Machine, dest: DestinationSpec) -> str:
+        """Safety checks for the home mirror; returns the source folder."""
+        source = machines.home_directory(self.cfg, target)
+        if dest.ssh is not None:
+            if not target.is_local:
+                raise ServiceError(f"{target.name} can only be backed up to a drive, not to the SSH destination")
+            # The far side can't be examined from here; rsync reports on it.
+            safety.check_source(source).raise_if_errors()
+            safety.check_destination(
+                dest.local_path or ".", source=source, require_exists=False, allow_create=True
+            ).raise_if_errors()
+        elif target.is_local:
+            safety.check_source(source).raise_if_errors()
+            safety.validate_backup_paths(source, dest.local_path, require_dest_exists=True).raise_if_errors()
+        else:
+            safety.check_destination(dest.local_path, source=source, require_exists=True).raise_if_errors()
+        return source
+
+    def _compare(self, target, dest: DestinationSpec, source: str, conn: SSHOptions | None):
+        """rsync dry run. Raises if it failed, since its counts would mean nothing."""
+        result, report = rsync_engine.run_dry_run(
+            source, dest.local_path, self._rsync_options(target), ssh=conn or dest.ssh, pull=conn is not None
         )
-        report.raise_if_errors()
-        options = self._rsync_options()
-        pull = False
-        destination = dest.local_path if dest.ssh is None else dest.local_path
-        return rsync_engine.run_dry_run(source, destination, options, ssh=dest.ssh, pull=pull)
+        if result.returncode not in (0, 23, 24):
+            lines = [line for line in result.stderr.splitlines() if line.strip()]
+            raise ServiceError(
+                f"Could not compare {target.name} with its backup (rsync code {result.returncode}): "
+                + (lines[0] if lines else "no message")
+            )
+        return result, report
+
+    def dry_run_backup(self, dest: DestinationSpec):
+        target = self.machine(dest.machine)
+        source = self._check_paths(target, dest)
+        return self._compare(target, dest, source, self._connect(target))
 
     def run_backup(
         self,
@@ -342,28 +467,18 @@ class PdbuService:
         dry_run: bool = False,
         confirm_delete: Callable[[int], bool] | None = None,
         on_progress: Callable[[ProgressEvent], None] | None = None,
+        on_message: Callable[[str], None] | None = None,
         cancel_event=None,
         force: bool = False,
+        allow_large_delete: bool = False,
     ) -> history.OperationRecord:
-        source = self.cfg.source.home_directory
+        """Back up one machine: its home folder, then its system data.
 
-        # --- critical safety checks (spec section 10) ---
-        source_report = safety.check_source(source)
-        source_report.raise_if_errors()
-
-        if dest.ssh is None:
-            dest_report = safety.validate_backup_paths(
-                source, dest.local_path, require_dest_exists=True
-            )
-            dest_report.raise_if_errors()
-        else:
-            dest_report = safety.check_destination(
-                dest.local_path or ".", source=source, require_exists=False, allow_create=True
-            )
-            # Remote paths cannot be locally stat()'d as a directory;
-            # existence is instead confirmed by the SSH connection test /
-            # actual rsync invocation, so only dangerous-path checks apply.
-
+        The two parts are independent, so trouble with one doesn't stop the
+        other, but the result is "success" only if every part succeeded.
+        """
+        target = self.machine(dest.machine)
+        source = machines.home_directory(self.cfg, target)
         stale = safety.read_stale_lock()
         if stale is not None and not force:
             raise ConfirmationRequired(
@@ -372,112 +487,186 @@ class PdbuService:
                 detail=stale,
             )
 
-        options = self._rsync_options()
-
-        # Free-space check (local drives only — remote checked via ssh_backend
-        # by the caller before invoking run_backup, since it needs a network
-        # round trip best done once, not on every retry of this method).
-        if dest.ssh is None and self.cfg.backup.verify_destination:
-            estimate = self._estimate_transfer_bytes(source, dest, options)
-            space_report = safety.check_free_space(dest.local_path, estimate)
-            space_report.raise_if_errors()
-
-        # Delete-count confirmation threshold.
-        if options.delete:
-            _, dry_report = rsync_engine.run_dry_run(
-                source, dest.local_path, options, ssh=dest.ssh
-            )
-            if safety.check_delete_confirmation_required(
-                dry_report.delete_count, self.cfg.backup.delete_confirm_threshold
-            ):
-                if confirm_delete is None or not confirm_delete(dry_report.delete_count):
-                    raise ConfirmationRequired(
-                        f"This backup would delete {dry_report.delete_count} files from the "
-                        "destination to mirror the source. Confirm to proceed.",
-                        detail=dry_report,
-                    )
-
         operation_id = history.new_operation_id()
         record = history.OperationRecord(
             operation_id=operation_id,
             operation_type="backup",
             mode=dest.kind,
             dry_run=dry_run,
-            source=source,
+            source=source if target.is_local else f"{target.name}:{source}",
             destination=dest.local_path or "",
             destination_identity=dest.destination_identity,
-            command_options=rsync_engine.build_rsync_command(
-                source, dest.local_path or "", options, ssh=dest.ssh, dry_run=dry_run
-            ),
+            machine=target.name,
         )
-
-        safety.acquire_operation_lock(operation_id, "backup", source, dest.local_path or "")
+        safety.acquire_operation_lock(operation_id, "backup", record.source, record.destination)
         op_logger, op_handler = logging_setup.get_operation_logger(operation_id)
         record.log_path = str(logging_setup.operation_log_path(operation_id))
-        op_logger.info("Backup started: %s -> %s (mode=%s, dry_run=%s)", source, dest.local_path, dest.kind, dry_run)
-        op_logger.info("Command: %s", " ".join(record.command_options))
+        op_logger.info(
+            "Backup started: %s -> %s (mode=%s, dry_run=%s)", record.source, dest.local_path, dest.kind, dry_run
+        )
+        problem: Exception | None = None
         try:
-            result = rsync_engine.run_live(
-                source,
-                dest.local_path,
-                options,
-                ssh=dest.ssh,
-                dry_run=dry_run,
-                on_progress=on_progress,
-                cancel_event=cancel_event,
-            )
-            stats = rsync_engine.parse_stats_output(result.stdout)
+            conn = self._connect(target)
+            if target.cfg.include_home:
+                try:
+                    self._backup_home(
+                        target, dest, conn, record, op_logger, dry_run=dry_run, confirm_delete=confirm_delete,
+                        on_progress=on_progress, cancel_event=cancel_event, allow_large_delete=allow_large_delete,
+                    )
+                except (ServiceError, safety.SafetyError, procutil.CommandNotFoundError, OSError) as exc:
+                    problem = exc
+                    record.components["home"] = "failed"
+                    record.errors.append(f"home folder: {exc}")
+            if target.cfg.include_system and not dry_run and record.components.get("home") != "cancelled":
+                self._backup_system(target, dest, conn, record, op_logger, on_message, cancel_event)
 
-            record.end_time = time.time()
-            record.exit_code = result.returncode
-            record.files_transferred = stats.number_of_regular_files_transferred
-            record.bytes_transferred = stats.total_transferred_file_size
-            record.files_deleted = stats.number_of_deleted_files
-            record.errors = [line for line in result.stderr.splitlines() if line.strip()]
-            record.warnings = []
-            if result.cancelled:
+            outcomes = set(record.components.values())
+            if "cancelled" in outcomes:
                 record.result = "cancelled"
-            elif result.returncode == 0:
+            elif outcomes == {"success"}:
                 record.result = "success"
-            elif result.returncode in (23, 24):
-                record.result = "partial"
-            else:
+            elif outcomes <= {"failed"}:
                 record.result = "failed"
-
-            op_logger.info("rsync exit code: %s", result.returncode)
-            op_logger.info(
-                "Files transferred: %s, bytes: %s, deleted: %s",
-                record.files_transferred, record.bytes_transferred, record.files_deleted,
-            )
-            for err in record.errors:
-                op_logger.error(err)
-            op_logger.info("Result: %s", record.result)
+            else:
+                record.result = "partial"
+            if problem is not None:
+                raise problem
             return record
+        except KeyboardInterrupt:
+            record.result = "cancelled"
+            raise
+        except Exception as exc:
+            if problem is None:
+                record.result = "failed"
+                record.errors.append(str(exc))
+            raise
         finally:
+            record.end_time = time.time()
+            for warning in record.warnings:
+                op_logger.warning(warning)
+            for error in record.errors:
+                op_logger.error(error)
+            op_logger.info("Result: %s", record.result)
             op_logger.removeHandler(op_handler)
             op_handler.close()
             safety.release_operation_lock()
             self.history.save(record)
             if self.cfg.logging.retention_days:
                 self.history.purge_older_than(self.cfg.logging.retention_days)
+                logging_setup.purge_old_logs(self.cfg.logging.retention_days)
 
-    def _estimate_transfer_bytes(self, source, dest, options) -> int:
+    def _backup_home(
+        self, target, dest, conn, record, op_logger, *, dry_run, confirm_delete, on_progress, cancel_event,
+        allow_large_delete,
+    ) -> None:
+        source = self._check_paths(target, dest)
+        options = self._rsync_options(target)
+
+        # One comparison answers both questions: is there room, and how much
+        # would be deleted?
+        _, report = self._compare(target, dest, source, conn)
+        stats = report.stats
+        if dest.ssh is None and self.cfg.backup.verify_destination:
+            safety.check_free_space(
+                dest.local_path, (stats.total_transferred_file_size if stats else None) or 0
+            ).raise_if_errors()
+        if options.delete:
+            self._check_deletions(target, report, confirm_delete, allow_large_delete)
+
+        ssh, pull = conn or dest.ssh, conn is not None
+        record.command_options = rsync_engine.build_rsync_command(
+            source, dest.local_path or "", options, ssh=ssh, dry_run=dry_run, pull=pull
+        )
+        op_logger.info("Command: %s", " ".join(record.command_options))
+        result = rsync_engine.run_live(
+            source, dest.local_path, options, ssh=ssh, pull=pull, dry_run=dry_run,
+            on_progress=on_progress, cancel_event=cancel_event,
+        )
+        stats = rsync_engine.parse_stats_output(result.stdout)
+        record.exit_code = result.returncode
+        record.files_transferred = stats.number_of_regular_files_transferred
+        record.bytes_transferred = stats.total_transferred_file_size
+        record.files_deleted = stats.number_of_deleted_files
+        messages = [line for line in result.stderr.splitlines() if line.strip()]
+        if result.returncode == 24 and not result.cancelled:
+            record.warnings += messages  # files removed while the copy ran: normal on a machine in use
+        else:
+            record.errors += messages
+        if result.cancelled:
+            outcome = "cancelled"
+        else:
+            outcome = {0: "success", 24: "success", 23: "partial"}.get(result.returncode, "failed")
+        record.components["home"] = outcome
+        op_logger.info("rsync exit code: %s", result.returncode)
+        op_logger.info(
+            "Files transferred: %s, bytes: %s, deleted: %s",
+            record.files_transferred, record.bytes_transferred, record.files_deleted,
+        )
+
+    def _check_deletions(self, target, report, confirm_delete, allow_large_delete) -> None:
+        count, stats = report.delete_count, report.stats
+        if not safety.check_delete_confirmation_required(count, self.cfg.backup.delete_confirm_threshold):
+            return
+        limit = self.cfg.backup.max_delete_percent
+        if stats and stats.number_of_files is not None:
+            saved = stats.number_of_files - (stats.number_of_created_files or 0) + count
+            percent = 100 * count / max(saved, 1)
+            if percent > limit and not allow_large_delete:
+                raise ServiceError(
+                    f"Refused: this would delete {count} files, {percent:.0f}% of {target.name}'s backup "
+                    f"(the limit is {limit}%). Check that its home folder is complete. If this is really "
+                    "intended, run the backup again with --allow-large-delete."
+                )
+        if confirm_delete is None or not confirm_delete(count):
+            raise ConfirmationRequired(
+                f"This backup would delete {count} files from the "
+                "destination to mirror the source. Confirm to proceed.",
+                detail=report,
+            )
+
+    def _backup_system(self, target, dest, conn, record, op_logger, on_message, cancel_event) -> None:
+        def note(text: str) -> None:
+            op_logger.info("System data %s", text)
+            if on_message is not None:
+                on_message(text)
+
         try:
-            _, report = rsync_engine.run_dry_run(source, dest.local_path, options, ssh=dest.ssh)
-            if report.stats and report.stats.total_transferred_file_size:
-                return report.stats.total_transferred_file_size
-        except Exception:  # noqa: BLE001 - estimation is best-effort
-            pass
-        return 0
+            if dest.system_path is None:
+                raise ServiceError("they are only saved to drives that have a backup_subdir")
+            encrypted = dest.drive_status is not None and dest.drive_status.is_luks
+            if not encrypted and not self.cfg.backup.allow_unencrypted_system_data:
+                raise ServiceError(
+                    "this drive is not encrypted, and they contain passwords and private keys "
+                    "(backup.allow_unencrypted_system_data overrides this)"
+                )
+            snapshot = system_data.create_snapshot(
+                Path(dest.system_path), target.name, conn, keep=self.cfg.backup.system_snapshots_to_keep,
+                cancel_event=cancel_event, on_message=note,
+            )
+        except system_data.Cancelled:
+            record.components["system"] = "cancelled"
+        except (ServiceError, system_data.SystemDataError, OSError) as exc:
+            record.components["system"] = "failed"
+            record.errors.append(f"databases and system settings NOT saved: {exc}")
+        else:
+            record.components["system"] = "partial" if snapshot.failures else "success"
+            record.errors += [f"NOT saved: {failure}" for failure in snapshot.failures]
+            record.warnings += snapshot.warnings
+            op_logger.info("System snapshot: %s (%d items, %d bytes)", snapshot.path, snapshot.items, snapshot.bytes)
 
     # -- verify ------------------------------------------------------
 
     def verify(self, dest: DestinationSpec):
         """Compare source and destination without modifying either."""
-        source = self.cfg.source.home_directory
-        options = self._rsync_options()
-        result, report = rsync_engine.run_dry_run(source, dest.local_path, options, ssh=dest.ssh)
-        return result, report
+        target = self.machine(dest.machine)
+        source = self._check_paths(target, dest)
+        return self._compare(target, dest, source, self._connect(target))
+
+    def verify_system(self, dest: DestinationSpec) -> tuple[Path | None, list[str]]:
+        """Re-read the newest system snapshot and check every checksum."""
+        if dest.system_path is None:
+            return None, ["this destination holds no databases or system settings"]
+        return system_data.verify_latest(Path(dest.system_path))
 
     # -- restore -------------------------------------------------------
 
