@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import os
+import re
 import tomllib
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from pathlib import Path
@@ -49,6 +50,30 @@ class BackupConfig:
     delete_confirm_threshold: int = 50
     bandwidth_limit_kbps: int = 0
     extra_rsync_options: list[str] = field(default_factory=list)
+    # Which machines a backup covers unless told otherwise (empty = only this one).
+    machines: list[str] = field(default_factory=list)
+    # Ask which machines to include each time a backup is started by hand.
+    ask_machines: bool = True
+    # A backup that would delete more than this share of the files already
+    # saved is refused, even with --yes: the source is probably incomplete.
+    max_delete_percent: int = 50
+    system_snapshots_to_keep: int = 5
+    # System data holds password hashes and private keys.
+    allow_unencrypted_system_data: bool = False
+
+
+@dataclass
+class MachineConfig:
+    """One machine to back up. ``hosts`` is empty for this machine itself."""
+
+    hosts: list[str] = field(default_factory=list)  # tried in order, e.g. LAN then Tailscale
+    username: str = ""
+    port: int = 22
+    identity_file: str = ""
+    home_directory: str = ""
+    include_home: bool = True
+    include_system: bool = True  # databases, service data and system settings
+    exclude: list[str] = field(default_factory=list)  # added to the general exclusions
 
 
 @dataclass
@@ -91,6 +116,9 @@ class SSHConfig:
     strict_host_key_checking: bool = True
     connect_timeout_seconds: int = 10
     bandwidth_limit_kbps: int = 0
+    # If set, refuse to back up unless a drive is mounted here on the remote
+    # machine; otherwise a missing drive would fill its system disk.
+    required_mount: str = ""
 
 
 @dataclass
@@ -146,6 +174,7 @@ class Config:
     notifications: NotificationsConfig = field(default_factory=NotificationsConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
     gui: GuiConfig = field(default_factory=GuiConfig)
+    machines: dict[str, MachineConfig] = field(default_factory=dict)
 
 
 _SECTION_TYPES = {
@@ -176,6 +205,10 @@ def config_from_dict(data: dict[str, Any]) -> Config:
     for section_name, section_type in _SECTION_TYPES.items():
         if section_name in data and isinstance(data[section_name], dict):
             setattr(cfg, section_name, _dataclass_from_dict(section_type, data[section_name]))
+    machines = data.get("machines", {})
+    if not isinstance(machines, dict) or not all(isinstance(m, dict) for m in machines.values()):
+        raise ConfigError("machines must be written as [machines.NAME] sections")
+    cfg.machines = {name: _dataclass_from_dict(MachineConfig, m) for name, m in machines.items()}
     return cfg
 
 
@@ -267,7 +300,10 @@ def save(cfg: Config, path: Path | None = None) -> Path:
     config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     text = dumps_toml(config_to_dict(cfg))
     tmp_path = config_path.with_suffix(".toml.tmp")
-    tmp_path.write_text(text, encoding="utf-8")
+    with open(os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
     os.chmod(tmp_path, 0o600)
     tmp_path.replace(config_path)
     os.chmod(config_path, 0o600)
@@ -285,6 +321,51 @@ def ensure_default_config() -> Path:
 # ---------------------------------------------------------------------------
 # Validation
 # ---------------------------------------------------------------------------
+
+_MACHINE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+# Neither may begin with "-", which ssh would read as an option.
+_HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_USER_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
+
+
+def _validate_machines(cfg: Config, errors: list[str]) -> None:
+    for name, machine in cfg.machines.items():
+        where = f"machines.{name}"
+        if not _MACHINE_NAME_RE.fullmatch(name):
+            errors.append(f"{where}: names may only contain letters, digits, '-' and '_'")
+        for key in ("hosts", "exclude"):
+            value = getattr(machine, key)
+            if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+                errors.append(f"{where}.{key} must be a list of strings")
+                return
+        for host in machine.hosts:
+            if not _HOST_RE.fullmatch(host):
+                errors.append(f"{where}.hosts: {host!r} is not a valid address")
+        if machine.username and not _USER_RE.fullmatch(machine.username):
+            errors.append(f"{where}.username is not valid")
+        if not (1 <= machine.port <= 65535):
+            errors.append(f"{where}.port must be between 1 and 65535")
+        home = machine.home_directory
+        if home and (not os.path.isabs(home) or ".." in Path(home).parts or home.rstrip("/") in ("", "/home")):
+            errors.append(f"{where}.home_directory must be one user's home folder, as an absolute path")
+        if machine.hosts and machine.include_home and not home:
+            errors.append(f"{where}.home_directory must be set")
+        if not machine.include_home and not machine.include_system:
+            errors.append(f"{where} has both include_home and include_system turned off")
+
+
+def _broad_exclusion_warnings(cfg: Config) -> list[str]:
+    """Plain names such as "cache/" skip *every* folder of that name."""
+    patterns = list(cfg.exclusions.additional)
+    for machine in cfg.machines.values():
+        patterns.extend(machine.exclude)
+    return [
+        f'Exclusion "{p}" skips every folder with that name, at any depth. To skip just one, '
+        'write its path from the home folder with a leading slash, e.g. "/Projects/cache/"'
+        for p in dict.fromkeys(patterns)
+        if re.fullmatch(r"[A-Za-z0-9_-]+/", p)
+    ]
+
 
 def validate(cfg: Config) -> list[str]:
     """Validate a Config, raising ConfigError with all problems found.
@@ -305,6 +386,13 @@ def validate(cfg: Config) -> list[str]:
         errors.append("backup.bandwidth_limit_kbps must be >= 0")
     if not isinstance(cfg.backup.extra_rsync_options, list):
         errors.append("backup.extra_rsync_options must be a list of strings")
+
+    if not 0 < cfg.backup.max_delete_percent <= 100:
+        errors.append("backup.max_delete_percent must be between 1 and 100")
+    if cfg.backup.system_snapshots_to_keep < 1:
+        errors.append("backup.system_snapshots_to_keep must be at least 1")
+    _validate_machines(cfg, errors)
+    warnings.extend(_broad_exclusion_warnings(cfg))
 
     for drive_name, drive in (("drive_a", cfg.drive_a), ("drive_b", cfg.drive_b)):
         if drive.mount_point and not os.path.isabs(drive.mount_point):

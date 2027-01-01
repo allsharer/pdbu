@@ -22,9 +22,25 @@ verify_destination = true     # re-check identity/space right before backing up
 delete_confirm_threshold = 50 # ask before deleting more than this many files
 bandwidth_limit_kbps = 0      # 0 = unlimited
 extra_rsync_options = []      # e.g. ["--partial"]
+machines = ["desk", "server"] # backed up by default; empty = only this machine
+ask_machines = true           # ask which ones at each backup started by hand
+max_delete_percent = 50       # refuse to delete more of a backup than this
+system_snapshots_to_keep = 5
+allow_unencrypted_system_data = false
+
+# One section per machine. 'pdbu machines add' writes these for you.
+[machines.desk]               # no hosts = this machine
+include_system = true         # databases, service data and system settings
+
+[machines.server]
+hosts = ["192.168.1.20", "server.vpn"]  # tried in order
+username = "alice"
+home_directory = "/home/alice"
+exclude = ["/Projects/cache/"]          # leading slash = only this folder
 
 [exclusions]
-additional = ["Videos/", "*.iso"]
+# "Videos/" would skip every folder of that name, at any depth.
+additional = ["/Videos/", "*.iso"]
 
 [exclusions.defaults_enabled]
 ".cache/" = true
@@ -63,11 +79,12 @@ identity_file = "~/.ssh/id_ed25519"
 host_alias = ""                # or an entry from ~/.ssh/config, e.g. "backup-nas"
 use_password_auth = false
 strict_host_key_checking = true
+required_mount = ""            # e.g. "/media/alice/DRIVE": refuse unless mounted there
 connect_timeout_seconds = 10
 bandwidth_limit_kbps = 0
 
 [reminders]
-interval_days = 7
+interval_days = 7              # a single drive of a pair is overdue after twice this
 snooze_hours = 24
 notifications_enabled = true
 

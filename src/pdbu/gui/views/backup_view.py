@@ -9,7 +9,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import GLib, Gtk
 
-from pdbu import safety, service as service_mod
+from pdbu import config as config_mod, machines as machines_mod, safety, service as service_mod
 from pdbu.gui import dialogs
 from pdbu.gui.workers import BackgroundTask
 
@@ -47,10 +47,17 @@ class BackupView(Gtk.Box):
         self.radio_ssh = Gtk.CheckButton(label="SSH destination")
         self.radio_ssh.set_group(self.radio_a)
         self.radio_a.set_active(True)
+        self._suggested: str | None = None
         for r in (self.radio_a, self.radio_b, self.radio_ssh):
             r.connect("toggled", lambda *_: self._update_paths())
             dest_box.append(r)
         self.append(dest_box)
+
+        self.machine_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        self.machine_checks: dict[str, Gtk.CheckButton] = {}
+        self.append(self.machine_box)
+        self.remember_btn = Gtk.CheckButton(label="Always back up these machines")
+        self.append(self.remember_btn)
 
         info_grid = Gtk.Grid(row_spacing=4, column_spacing=16)
         info_grid.attach(Gtk.Label(label="Source:", xalign=0), 0, 0, 1, 1)
@@ -97,7 +104,52 @@ class BackupView(Gtk.Box):
         self.append(self.result_label)
 
     def refresh(self) -> None:
+        self._load_machines()
+        self._update_suggestion()
         self._update_paths()
+
+    def _update_suggestion(self) -> None:
+        """Mark the suggested drive, and select it when the suggestion changes.
+
+        Otherwise the user's own choice is left alone.
+        """
+        svc = self.window.service
+        if svc is None:
+            return
+        suggested = svc.suggested_drive()
+        for key, radio in (("drive_a", self.radio_a), ("drive_b", self.radio_b)):
+            name = getattr(svc.cfg, key).name
+            radio.set_label(f"{name} (suggested)" if key == suggested else name)
+            if key == suggested != self._suggested:
+                radio.set_active(True)
+        self._suggested = suggested
+
+    def _load_machines(self) -> None:
+        """One tick box per machine; ticks already made are kept."""
+        svc = self.window.service
+        if svc is None:
+            return
+        names = list(machines_mod.all_machines(svc.cfg))
+        if names != list(self.machine_checks):
+            while (child := self.machine_box.get_first_child()) is not None:
+                self.machine_box.remove(child)
+            self.machine_checks = {}
+            self.machine_box.append(Gtk.Label(label="Machines:"))
+            try:
+                usual = svc.default_machines()
+            except service_mod.ServiceError:
+                usual = [svc.local_name]
+            for name in names:
+                check = Gtk.CheckButton(label=name)
+                check.set_active(name in usual)
+                check.connect("toggled", lambda *_: self._update_paths())
+                self.machine_checks[name] = check
+                self.machine_box.append(check)
+        self.machine_box.set_visible(len(names) > 1)
+        self.remember_btn.set_visible(len(names) > 1)
+
+    def _selected_machines(self) -> list[str]:
+        return [name for name, check in self.machine_checks.items() if check.get_active()]
 
     def _selected_drive_key(self) -> str | None:
         if self.radio_a.get_active():
@@ -110,7 +162,7 @@ class BackupView(Gtk.Box):
         svc = self.window.service
         if svc is None:
             return
-        self.source_label.set_label(self.window.cfg.source.home_directory)
+        self.source_label.set_label(", ".join(self._selected_machines()) or "No machine selected")
         if self.radio_ssh.get_active():
             cfg = self.window.cfg.ssh
             self.dest_label.set_label(
@@ -131,10 +183,13 @@ class BackupView(Gtk.Box):
         else:
             self.dest_label.set_label(f"{status.label}: connected, not mounted")
 
-    def _resolve_destination(self):
+    def _open_destination(self) -> str:
+        """Make the chosen destination ready; may ask for a passphrase."""
         svc = self.window.service
+        if not self._selected_machines():
+            raise service_mod.ServiceError("Choose at least one machine")
         if self.radio_ssh.get_active():
-            return svc.prepare_ssh_destination()
+            return "ssh"
 
         drive_key = self._selected_drive_key()
         drive_cfg = getattr(svc.cfg, drive_key)
@@ -151,40 +206,33 @@ class BackupView(Gtk.Box):
         status = svc.drive_statuses()[drive_key]
         if not status.mounted:
             svc.mount_drive(drive_key)
-        return svc.prepare_local_destination(drive_key)
+        return drive_key
+
+    def _destination_for(self, kind: str, name: str):
+        svc = self.window.service
+        if kind == "ssh":
+            if not svc.machine(name).is_local:
+                raise service_mod.ServiceError("can only be backed up to a drive, not to the SSH destination")
+            return svc.prepare_ssh_destination()
+        return svc.prepare_local_destination(kind, name)
 
     def _on_dry_run(self, *_args) -> None:
-        svc = self.window.service
-        try:
-            dest = self._resolve_destination()
-            result, report = svc.dry_run_backup(dest)
-        except (service_mod.ServiceError, safety.SafetyError) as exc:
-            dialogs.show_message(self.window, "Dry run failed", str(exc), is_error=True)
-            return
-        self.result_label.set_label(
-            f"Dry run: {len(report.added)} to add, {len(report.updated)} to update, "
-            f"{len(report.deleted)} to delete."
-        )
+        def each(name, dest):
+            result, report = self.window.service.dry_run_backup(dest)
+            text = (
+                f"{len(report.added)} to add, {len(report.updated)} to update, {len(report.deleted)} to delete"
+            )
+            return ("success" if result.returncode in (0, 24) else "partial"), text
+
+        self._run_for_machines("Dry run (home folders only)", each, lock=False)
 
     def _on_start(self, *_args) -> None:
         svc = self.window.service
-        try:
-            dest = self._resolve_destination()
-        except (service_mod.ServiceError, safety.SafetyError) as exc:
-            dialogs.show_message(self.window, "Cannot start backup", str(exc), is_error=True)
-            return
+        if self.remember_btn.get_active() and self._selected_machines():
+            svc.cfg.backup.machines = self._selected_machines()
+            config_mod.save(svc.cfg)
 
-        self.start_btn.set_sensitive(False)
-        self.dry_run_btn.set_sensitive(False)
-        self.cancel_btn.set_sensitive(True)
-        self.progress_bar.set_fraction(0.0)
-        self.result_label.set_label("Backup in progress…")
-        self.task = BackgroundTask()
-
-        def on_progress(event):
-            BackgroundTask.marshal(self._apply_progress, event)
-
-        def confirm_delete(n: int) -> bool:
+        def ask_delete(n: int) -> bool:
             done = threading.Event()
             holder = {}
 
@@ -204,19 +252,70 @@ class BackupView(Gtk.Box):
             done.wait()
             return holder.get("ok", False)
 
-        def work():
-            return svc.run_backup(
+        def each(name, dest):
+            record = svc.run_backup(
                 dest,
-                confirm_delete=confirm_delete,
-                on_progress=on_progress,
+                confirm_delete=ask_delete,
+                on_progress=lambda event: BackgroundTask.marshal(self._apply_progress, event),
+                on_message=lambda text: BackgroundTask.marshal(self._show_step, f"{name}: {text}"),
                 cancel_event=self.task.cancel_event,
             )
+            text = f"{record.files_transferred or 0} file(s) transferred, {_format_bytes(record.bytes_transferred)}"
+            if record.errors:
+                text += f". {record.errors[0]}"
+            return record.result, text
 
-        def on_done(record, error):
-            self._on_backup_finished(dest, record, error)
+        self._run_for_machines("Backup", each, lock=True)
+
+    def _show_step(self, text: str) -> bool:
+        self.current_file_label.set_label(text)
+        return False
+
+    def _run_for_machines(self, title: str, each, *, lock: bool) -> None:
+        """Run ``each(name, dest)`` for every ticked machine, off the UI thread."""
+        try:
+            kind = self._open_destination()
+        except (service_mod.ServiceError, safety.SafetyError) as exc:
+            dialogs.show_message(self.window, f"{title} could not start", str(exc), is_error=True)
+            return
+        names = self._selected_machines()
+        self.start_btn.set_sensitive(False)
+        self.dry_run_btn.set_sensitive(False)
+        self.cancel_btn.set_sensitive(True)
+        self.progress_bar.set_fraction(0.0)
+        self.result_label.set_label(f"{title} in progress…")
+        self.task = task = BackgroundTask()
+
+        def work():
+            lines = []
+            for name in names:
+                if task.cancel_event.is_set():
+                    lines.append(f"{name}: not started")
+                    continue
+                BackgroundTask.marshal(self._show_step, f"{name}: comparing…")
+                try:
+                    outcome, text = each(name, self._destination_for(kind, name))
+                    lines.append(f"{name}: {outcome}. {text}")
+                except Exception as exc:  # noqa: BLE001 - one machine must not stop the next
+                    lines.append(f"{name}: FAILED. {exc}")
+            return "\n".join(lines)
+
+        def on_done(text, error):
+            self.start_btn.set_sensitive(True)
+            self.dry_run_btn.set_sensitive(True)
+            self.cancel_btn.set_sensitive(False)
+            svc = self.window.service
+            if lock and kind != "ssh" and getattr(svc.cfg, kind).lock_after_backup:
+                try:
+                    svc.unmount_drive(kind)
+                except service_mod.ServiceError as exc:
+                    text = f"{text}\n{exc}"
+            self._update_suggestion()
+            self.current_file_label.set_label("")
+            self.result_label.set_label(f"{title}:\n{text if error is None else error}")
             return False
 
-        self.task.run(work, on_done=on_done)
+        task.run(work, on_done=on_done)
 
     def _apply_progress(self, event) -> bool:
         if event.current_file:
@@ -233,31 +332,3 @@ class BackupView(Gtk.Box):
     def _on_cancel(self, *_args) -> None:
         self.task.cancel()
         self.result_label.set_label("Cancelling…")
-
-    def _on_backup_finished(self, dest, record, error) -> bool:
-        self.start_btn.set_sensitive(True)
-        self.dry_run_btn.set_sensitive(True)
-        self.cancel_btn.set_sensitive(False)
-
-        svc = self.window.service
-        if dest.kind in ("drive_a", "drive_b"):
-            drive_cfg = getattr(svc.cfg, dest.kind)
-            if drive_cfg.lock_after_backup:
-                try:
-                    svc.unmount_drive(dest.kind)
-                except service_mod.ServiceError:
-                    pass
-
-        if error is not None:
-            if isinstance(error, service_mod.ConfirmationRequired):
-                self.result_label.set_label("Backup cancelled: confirmation was not given.")
-            else:
-                self.result_label.set_label(f"Backup failed: {error}")
-            return False
-
-        self.progress_bar.set_fraction(1.0)
-        self.result_label.set_label(
-            f"Result: {record.result}. {record.files_transferred or 0} file(s) transferred, "
-            f"{_format_bytes(record.bytes_transferred)}, {record.files_deleted or 0} deleted."
-        )
-        return False

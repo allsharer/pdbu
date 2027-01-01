@@ -294,6 +294,29 @@ def test_notifications_test_fails_when_nothing_available(cli_env, runner, monkey
 # reminder-check (per-destination staleness + fallback channel)
 # ---------------------------------------------------------------------------
 
+def test_no_reminder_after_a_backup_on_one_of_two_drives(cli_env, runner, monkeypatch):
+    sent = []
+    monkeypatch.setattr(cli_mod.notifications, "available", lambda: True)
+    monkeypatch.setattr(cli_mod.notifications, "send_reminder_notification", lambda body: sent.append(body))
+    cfg = config.load()
+    cfg.drive_b.filesystem_uuid = "FAKE-FS-UUID-B"
+    config.save(cfg)
+    runner.invoke(cli_mod.cli, ["-q", "backup", "--drive-a"])
+    assert runner.invoke(cli_mod.cli, ["reminder-check"]).exit_code == cli_mod.EXIT_OK
+    assert sent == []
+    assert "Due now: False" in runner.invoke(cli_mod.cli, ["schedule"]).output
+    checks = {c["name"]: c["status"] for c in json.loads(runner.invoke(cli_mod.cli, ["doctor", "--json"]).output)}
+    assert checks["Destination: Backup Drive B"] == "ok"
+
+    svc = service.PdbuService(config.load())
+    record = svc.history.last_successful_backup()
+    record.end_time -= 8 * 86400
+    svc.history.save(record)
+    svc.close()
+    runner.invoke(cli_mod.cli, ["reminder-check"])
+    assert len(sent) == 1 and "was 8.0 day" in sent[0]
+
+
 def test_reminder_check_names_the_stale_destination_in_fallback_body(cli_env, runner, monkeypatch):
     monkeypatch.setattr(cli_mod.notifications, "available", lambda: False)
     sent = {}

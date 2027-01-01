@@ -32,6 +32,9 @@ def setup_app_logging(*, verbose: bool = False, quiet: bool = False) -> logging.
     console = logging.StreamHandler()
     console.setLevel(console_level)
     console.setFormatter(logging.Formatter("%(message)s"))
+    if not verbose:
+        # Operations have their own log file, and the command reports on them itself.
+        console.addFilter(lambda entry: not entry.name.startswith(f"{_APP_LOGGER_NAME}.op."))
     logger.addHandler(console)
 
     app_log_path = paths.log_dir() / "pdbu.log"

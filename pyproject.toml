@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pdbu"
-version = "1.0.0"
+version = "2.0.0"
 description = "PDBU — Personal Directory Backup Utility: rsync-based home directory backup/restore for Ubuntu Linux"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -40,3 +40,5 @@ pdbu = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Test this source tree, not a copy installed with install.sh.
+pythonpath = ["src"]

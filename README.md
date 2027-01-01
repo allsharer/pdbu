@@ -18,13 +18,18 @@ GTK4/PyGObject installed.
 - Detects, unlocks, and mounts LUKS-encrypted backup drives, identifying
   them by UUID (not device name), and recommends alternating between two
   labelled drives (**Backup Drive A** / **Backup Drive B**).
+- Backs up **several machines** onto the same drives: other machines are
+  copied over SSH, and you choose which ones at each backup.
+- Saves **databases, service data and system settings** as checked, dated
+  snapshots, beside the home folders.
 - Backs up over SSH with host-key verification, bandwidth limiting, and
   connection testing.
 - Restores a full backup or hand-picked files/folders, to the original
   location or somewhere else, with configurable conflict handling.
 - Reminds you when a backup is overdue via desktop notifications, driven by
   a `systemd --user` timer — no need to keep PDBU running.
-- Never runs as root. Drive unlock/mount goes through `udisksctl`
+- Never runs as root itself; one small read-only helper, which you install
+  per machine, reads system data through `sudo`. Drive unlock/mount goes through `udisksctl`
   (PolicyKit-authenticated); no LUKS passphrase or SSH password is ever
   written to disk in plain text — they go through the desktop keyring
   (`secret-tool`) if you choose to save them.
@@ -59,6 +64,9 @@ and below, but you should still understand what you're enabling:
 - You can disable `--delete` entirely (`backup.delete_removed_files =
   false` in config, or the matching Settings toggle) if you'd rather PDBU
   only ever add/update files and never remove anything from the backup.
+- A backup that would delete more than `backup.max_delete_percent` (default
+  50) of the files already saved is refused **even with `--yes`**, because it
+  usually means the source is incomplete. `--allow-large-delete` permits it.
 - `pdbu backup --dry-run` (or the GUI's "Dry Run" button) always shows
   exactly what would be added, updated, and deleted before anything runs.
 
@@ -106,8 +114,15 @@ back up to it rather than risk mirroring onto the wrong disk.
 `pdbu drives` (or the Dashboard) shows which of Drive A / Drive B is
 currently connected, which one was used for the last successful backup,
 and recommends the *other* one for the next backup — so you naturally keep
-one drive off-site while backing up to the other. `pdbu backup` with no
-destination flag uses this recommendation automatically.
+one drive off-site while backing up to the other.
+
+This is only a suggestion. Either drive can hold any machine, and one run puts
+all its machines on the same drive. `pdbu backup` with no destination flag
+asks which drive to use, with the suggested one as the default; it doesn't ask
+when the suggested drive is the only one connected. When nobody can be asked
+(`-y`, `-q`, or no terminal), it uses the suggested drive if connected,
+otherwise the other one. `--drive-a` or `--drive-b` skips the question. The
+GUI preselects the suggested drive.
 
 ### Unlocking a drive
 
@@ -134,20 +149,86 @@ In `[ssh]` (via `pdbu config --edit` or Settings → SSH):
   fingerprint first.
 - `connect_timeout_seconds`, `bandwidth_limit_kbps`
 
-Use Settings → SSH → **Test Connection** (or `pdbu drives`/a manual `ssh`
-check) before your first backup. PDBU also checks remote free space before
-backing up, and warns you if the remote filesystem can't preserve Linux
+- `required_mount` — if the destination is a drive on the remote machine, its
+  mount point there. PDBU then refuses to run while it isn't mounted.
+
+This pushes *this machine's home folder* to another machine. To save another
+machine, or any databases and system settings, see
+[Backing up several machines](#backing-up-several-machines).
+
+Use Settings → SSH → **Test Connection** (or a manual `ssh` check) before
+your first backup; it also warns you if the remote filesystem can't preserve Linux
 ownership, permissions, ACLs, or extended attributes (common on non-Linux
 NAS filesystems like FAT/exFAT/some SMB shares).
 
+## Backing up several machines
+
+Install PDBU on the machine the drives are plugged into. The others only need
+an SSH key login, `rsync` and Python 3.11 or newer.
+
+```bash
+pdbu machines add desk                                  # this machine, by its own name
+pdbu machines add server --host 192.168.1.20 --host server.vpn
+pdbu machines install-collector desk                    # once each; asks for that machine's sudo password
+pdbu machines install-collector server
+pdbu machines test                                      # what can be reached, and what would be saved
+```
+
+Several `--host` addresses are tried in order. `--no-home` / `--no-system`
+leave out a part. Machines are not tied to a drive; a `drives` setting left
+over from version 2.0.0 is ignored.
+
+**Choosing machines.** `pdbu backup` asks which machines to include, offering
+the usual ones. Set those with `pdbu machines select desk server`; add
+`--no-ask` to stop the question. For one run, use `--machine NAME`
+(repeatable) or `--all-machines`. The GUI has a tick box per machine.
+
+**On the drive:**
+
+```
+<backup_subdir>/desk/                          mirror of its home folder
+<backup_subdir>/server/
+<backup_subdir>/_system/server/20260101-093000/   databases, services, settings
+```
+
+**What the system part holds**, found automatically on each machine:
+
+- every running PostgreSQL, MariaDB and MySQL container, as a full SQL dump;
+- all other local Docker volumes;
+- `/etc`, `/srv`, `/usr/local`, `/root`, `/var/www`, cron tables, and the
+  state of FHDrive, SFTPGo, Mosquitto, Tailscale and Bluetooth;
+- SQLite databases among that service state, through SQLite's own backup, with an integrity check;
+- lists of packages, services, containers, disks and network settings.
+
+It can't export databases installed directly on a machine (outside Docker);
+it says so if it finds one. Add other folders on that machine in
+`/etc/pdbu-collect.toml` (owned by root): `extra_paths = ["/opt/thing"]`,
+`exclude = ["/srv/big"]`.
+
+Every item must arrive with the right size and checksum. If one doesn't, the
+result is `partial`, the folder is marked `-INCOMPLETE`, and the machine stays
+overdue. The last `backup.system_snapshots_to_keep` complete snapshots
+(default 5) are kept; unchanged files share their space. As they contain
+password hashes and keys, they are only written to encrypted drives.
+
+**Restoring.** Home folders: `pdbu restore --machine server --source drive-a
+--destination FOLDER`. System data is restored by hand, following the
+`RESTORE.txt` in each snapshot.
+
+**The helper**, `/usr/local/sbin/pdbu-collect`, is read-only, but it lets that
+user read every system file without a password. Withdraw it with
+`sudo rm /usr/local/sbin/pdbu-collect /etc/sudoers.d/pdbu-collect`.
+
 ## Performing a backup
 
-GUI: **Back Up Now** → choose Drive A / Drive B / SSH → **Start Backup**.
+GUI: **Back Up Now** → tick the machines → choose Drive A / Drive B / SSH → **Start Backup**.
 
 CLI:
 
 ```bash
-pdbu backup                 # uses the recommended (alternating) drive
+pdbu backup                 # asks which machines, and which drive (suggesting one)
+pdbu backup --machine server # just this one (repeatable)
+pdbu backup --all-machines
 pdbu backup --drive-a
 pdbu backup --drive-b
 pdbu backup --ssh
@@ -202,7 +283,9 @@ pdbu verify --ssh --json
 Compares source and destination without modifying either (it's a dry run
 under the hood) and reports any differences. Run this any time you want to
 confirm a backup is actually complete and accurate, independent of what
-the last backup's exit code said.
+the last backup's exit code said. Add `--machine NAME` for another machine.
+The newest databases and system settings are re-read from the drive and
+checked against their checksums; damage gives exit code 1.
 
 ## How reminders work
 
@@ -214,9 +297,17 @@ pdbu schedule                    # show current schedule status
 ```
 
 Reminders are based on the last **successful** backup only — a failed or
-cancelled attempt doesn't reset the countdown, and each configured
-destination (drive A, drive B, SSH) is tracked separately, so one drive
-falling behind is caught even while the other keeps backing up on time.
+cancelled attempt doesn't reset the countdown. Each usual machine is tracked
+separately. With an interval of 7 days:
+
+- a backup is due 7 days after a machine's last one on *either* drive;
+- a single drive is overdue after 14 days (twice the interval, because the
+  drives take turns), so a forgotten drive is caught even while the other
+  keeps backing up on time. A drive that is new to a machine gets those 14
+  days from the machine's first backup on the other one;
+- with only one drive set up, that drive is overdue after 7 days;
+- the SSH destination, if enabled, is due every 7 days by itself.
+
 A `systemd --user` timer (`pdbu-reminder.timer`, installed by
 `install.sh`) runs `pdbu reminder-check` periodically; that command
 decides whether a notification is actually due and shows one with
@@ -342,6 +433,9 @@ src/pdbu/
   safety.py                 dangerous-path / nesting / free-space / stale-lock checks
   devices.py, luks.py       drive detection (lsblk) and LUKS unlock/mount (udisksctl)
   rsync_engine.py           rsync command construction, execution, progress/dry-run parsing
+  machines.py               which machines exist and how they are reached
+  system_data.py            snapshots of databases, service data and settings
+  data/pdbu_collect.py      the root-side helper (standalone, standard library only)
   restore.py                restore engine (conflict modes, selective restore)
   ssh_backend.py            SSH config parsing, connection testing, remote free space
   history.py, logging_setup.py   SQLite operation history and per-operation log files

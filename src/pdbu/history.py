@@ -61,6 +61,8 @@ class OperationRecord:
     exit_code: int | None = None
     result: str = "in_progress"  # success | partial | failed | cancelled | in_progress
     log_path: str = ""
+    machine: str = ""  # "" = the machine PDBU itself runs on
+    components: dict[str, str] = field(default_factory=dict)  # e.g. {"home": "success"}
 
     @property
     def duration_seconds(self) -> float | None:
@@ -89,6 +91,8 @@ class OperationRecord:
             "exit_code": self.exit_code,
             "result": self.result,
             "log_path": self.log_path,
+            "machine": self.machine,
+            "components": self.components,
         }
 
 
@@ -108,6 +112,10 @@ def _connect(db_path: Path | None = None) -> sqlite3.Connection:
     conn = sqlite3.connect(str(path), check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.executescript(_SCHEMA)
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(operations)")}
+    for column in ("machine", "components"):
+        if column not in existing:
+            conn.execute(f"ALTER TABLE operations ADD COLUMN {column} TEXT")
     conn.commit()
     if is_new:
         try:
@@ -138,6 +146,8 @@ def _row_to_record(row: sqlite3.Row) -> OperationRecord:
         exit_code=row["exit_code"],
         result=row["result"],
         log_path=row["log_path"] or "",
+        machine=row["machine"] or "",
+        components=json.loads(row["components"]) if row["components"] else {},
     )
 
 
@@ -170,8 +180,8 @@ class HistoryStore:
                     operation_id, operation_type, mode, dry_run, start_time, end_time,
                     source, destination, destination_identity, command_options,
                     files_examined, files_transferred, bytes_transferred, files_deleted,
-                    warnings, errors, exit_code, result, log_path
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    warnings, errors, exit_code, result, log_path, machine, components
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(operation_id) DO UPDATE SET
                     end_time=excluded.end_time,
                     files_examined=excluded.files_examined,
@@ -182,7 +192,9 @@ class HistoryStore:
                     errors=excluded.errors,
                     exit_code=excluded.exit_code,
                     result=excluded.result,
-                    log_path=excluded.log_path
+                    log_path=excluded.log_path,
+                    machine=excluded.machine,
+                    components=excluded.components
                 """,
                 (
                     record.operation_id,
@@ -204,6 +216,8 @@ class HistoryStore:
                     record.exit_code,
                     record.result,
                     record.log_path,
+                    record.machine or None,
+                    json.dumps(record.components),
                 ),
             )
             self._conn.commit()
@@ -236,20 +250,38 @@ class HistoryStore:
                 ).fetchall()
         return [_row_to_record(r) for r in rows]
 
-    def last_successful_backup(self, mode: str | None = None) -> OperationRecord | None:
+    def last_successful_backup(
+        self, mode: str | None = None, *, machine: str | None = None, local_machine: str = "", oldest: bool = False
+    ) -> OperationRecord | None:
+        """Latest (or oldest known) success, optionally for one destination and/or one machine.
+
+        Rows without a machine belong to ``local_machine``.
+        """
+        query = "SELECT * FROM operations WHERE operation_type='backup' AND result='success' AND dry_run=0"
+        values: list[str] = []
+        if mode:
+            query += " AND mode=?"
+            values.append(mode)
+        if machine is not None:
+            query += " AND COALESCE(machine, ?)=?"
+            values += [local_machine, machine]
         with self._lock:
-            if mode:
-                row = self._conn.execute(
-                    "SELECT * FROM operations WHERE operation_type='backup' AND result='success' "
-                    "AND dry_run=0 AND mode=? ORDER BY end_time DESC LIMIT 1",
-                    (mode,),
-                ).fetchone()
-            else:
-                row = self._conn.execute(
-                    "SELECT * FROM operations WHERE operation_type='backup' AND result='success' "
-                    "AND dry_run=0 ORDER BY end_time DESC LIMIT 1"
-                ).fetchone()
+            row = self._conn.execute(query + f" ORDER BY end_time {'ASC' if oldest else 'DESC'} LIMIT 1", values).fetchone()
         return _row_to_record(row) if row else None
+
+    def assign_machines(self, infer) -> None:
+        """Label rows from before machines were recorded; ``infer(destination)`` may return None."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT operation_id, destination FROM operations WHERE machine IS NULL AND operation_type='backup'"
+            ).fetchall()
+            for row in rows:
+                name = infer(row["destination"])
+                if name:
+                    self._conn.execute(
+                        "UPDATE operations SET machine=? WHERE operation_id=?", (name, row["operation_id"])
+                    )
+            self._conn.commit()
 
     def last_operation(self, operation_type: str | None = None) -> OperationRecord | None:
         results = self.list(operation_type=operation_type, limit=1)
@@ -261,7 +293,13 @@ class HistoryStore:
         cutoff = time.time() - retention_days * 86400
         with self._lock:
             cursor = self._conn.execute(
-                "DELETE FROM operations WHERE start_time < ?", (cutoff,)
+                # Never forget the last good backup of a machine on a drive, or a
+                # long-unused drive would look as if it had never been used.
+                "DELETE FROM operations WHERE start_time < ? AND operation_id NOT IN ("
+                "SELECT operation_id FROM (SELECT operation_id, MAX(COALESCE(end_time, start_time)) FROM operations "
+                "WHERE operation_type='backup' AND result='success' AND dry_run=0 "
+                "GROUP BY mode, COALESCE(machine, '')))",
+                (cutoff,),
             )
             self._conn.commit()
             return cursor.rowcount

@@ -164,7 +164,7 @@ class RestoreView(Gtk.Box):
             status = svc.drive_statuses()[drive_key]
             if not status.mounted:
                 svc.mount_drive(drive_key)
-            dest = svc.prepare_local_destination(drive_key)
+            dest = svc.prepare_local_destination(drive_key, for_reading=True)
             self.backup_root = dest.local_path
         except (service_mod.ServiceError, safety.SafetyError) as exc:
             dialogs.show_message(self.window, "Could not load backup", str(exc), is_error=True)
