@@ -208,7 +208,9 @@ def check_destination_staleness(svc) -> list[DoctorCheck]:
     checks = []
     for key, sched in schedules.items():
         label = destination_label(svc.cfg, key)
-        if sched.last_successful_backup is None:
+        if sched.last_successful_backup is None and not sched.overdue:
+            checks.append(_check(f"Destination: {label}", STATUS_OK, f"{label} doesn't hold every machine yet, but isn't overdue."))
+        elif sched.last_successful_backup is None:
             checks.append(_check(
                 f"Destination: {label}", STATUS_WARN, f"{label} has never had a successful backup.",
             ))
@@ -229,7 +231,9 @@ def check_machines(cfg: Config, svc) -> list[DoctorCheck]:
     checks = []
     for (name, key), sched in svc.machine_schedules().items():
         label = f"Machine: {name} on {destination_label(cfg, key)}"
-        if sched.last_successful_backup is None:
+        if sched.last_successful_backup is None and not sched.overdue:
+            checks.append(_check(label, STATUS_OK, "not backed up here yet; not due yet."))
+        elif sched.last_successful_backup is None:
             checks.append(_check(label, STATUS_WARN, "never completely backed up here."))
         elif sched.overdue:
             age = (time.time() - sched.last_successful_backup) / 86400

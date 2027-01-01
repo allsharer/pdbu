@@ -251,9 +251,9 @@ class HistoryStore:
         return [_row_to_record(r) for r in rows]
 
     def last_successful_backup(
-        self, mode: str | None = None, *, machine: str | None = None, local_machine: str = ""
+        self, mode: str | None = None, *, machine: str | None = None, local_machine: str = "", oldest: bool = False
     ) -> OperationRecord | None:
-        """Latest success, optionally for one destination and/or one machine.
+        """Latest (or oldest known) success, optionally for one destination and/or one machine.
 
         Rows without a machine belong to ``local_machine``.
         """
@@ -266,7 +266,7 @@ class HistoryStore:
             query += " AND COALESCE(machine, ?)=?"
             values += [local_machine, machine]
         with self._lock:
-            row = self._conn.execute(query + " ORDER BY end_time DESC LIMIT 1", values).fetchone()
+            row = self._conn.execute(query + f" ORDER BY end_time {'ASC' if oldest else 'DESC'} LIMIT 1", values).fetchone()
         return _row_to_record(row) if row else None
 
     def assign_machines(self, infer) -> None:

@@ -153,32 +153,54 @@ class PdbuService:
         return last.end_time if last else None
 
     def destinations_for(self, machine: str) -> list[str]:
-        """Configured destinations that are meant to hold this machine."""
+        """Configured destinations that can hold this machine: either drive, and SSH for this one."""
         target = self.machine(machine)
-        return [
-            key for key in self._configured_destinations()
-            if (target.is_local if key == "ssh" else not target.cfg.drives or key in target.cfg.drives)
-        ]
+        return [key for key in self._configured_destinations() if key != "ssh" or target.is_local]
 
     def machine_schedules(self, *, state=None) -> dict[tuple[str, str], "scheduler.ScheduleStatus"]:
-        """Schedule of each (machine, destination) pair a normal backup covers."""
+        """Schedule of each (machine, destination) pair a normal backup covers.
+
+        The drives take turns, so with two of them each has two intervals. A
+        drive that never held the machine gets that long from the machine's
+        first backup on the other drive.
+        """
         state = state if state is not None else scheduler.load_state()
-        return {
-            (name, key): scheduler.compute_schedule(self.cfg.reminders, self.last_success(name, key), state=state)
-            for name in self.default_machines()
-            for key in self.destinations_for(name)
-        }
+        drives = self._configured_drives()
+        schedules = {}
+        for name in self.default_machines():
+            firsts = [
+                record.end_time for key in drives
+                if (record := self.history.last_successful_backup(
+                    key, machine=name, local_machine=self.local_name, oldest=True)) and record.end_time
+            ]
+            for key in self.destinations_for(name):
+                turns = {"intervals": len(drives), "since": min(firsts, default=None)} if key in drives else {}
+                schedules[name, key] = scheduler.compute_schedule(
+                    self.cfg.reminders, self.last_success(name, key), state=state, **turns
+                )
+        return schedules
 
     def choose_drive(self, machine: str) -> str:
         """The connected drive that has gone longest without this machine."""
         target = self.machine(machine)
-        allowed = target.cfg.drives or ["drive_a", "drive_b"]
-        statuses = self.drive_statuses()
-        connected = [key for key in allowed if statuses[key].connected]
+        connected = [key for key, status in self.drive_statuses().items() if status.connected]
         if not connected:
-            names = " or ".join(_drive_config(self.cfg, key).name for key in allowed)
-            raise ServiceError(f"{names} is not connected. Plug it in and try again.")
+            raise ServiceError(
+                f"Neither {self.cfg.drive_a.name} nor {self.cfg.drive_b.name} is connected. Plug one in and try again."
+            )
         return min(connected, key=lambda key: self.last_success(target.name, key) or 0)
+
+    def suggested_drive(self) -> str:
+        """The drive to use next: the one that did not get the last successful backup.
+
+        Only a suggestion, for all machines together; either drive may be used.
+        """
+        configured = self._configured_drives()
+        if len(configured) == 1:
+            return configured[0]
+        done = [r for r in map(self.history.last_successful_backup, ("drive_a", "drive_b")) if r]
+        last = max(done, key=lambda r: r.end_time or 0, default=None)
+        return devices.recommend_next_drive(last.mode if last else None)
 
     # -- status -------------------------------------------------------
 
@@ -192,21 +214,18 @@ class PdbuService:
     def dashboard_status(self) -> DashboardStatus:
         last = self.history.last_successful_backup()
         state = scheduler.load_state()
-        sched = scheduler.compute_schedule(
-            self.cfg.reminders,
-            self.worst_case_last_backup(),
-            state=state,
-        )
-        recommended = devices.recommend_next_drive(last.mode if last else None)
         return DashboardStatus(
             last_backup=last,
-            schedule=sched,
-            recommended_drive=recommended,
+            schedule=self.overall_schedule(state=state),
+            recommended_drive=self.suggested_drive(),
             drive_statuses=self.drive_statuses(),
             ssh_configured=self.cfg.ssh.enabled,
             recent_operations=self.history.list(limit=10),
             destination_schedules=self.per_destination_schedules(state=state),
         )
+
+    def _configured_drives(self) -> list[str]:
+        return [key for key in self._configured_destinations() if key != "ssh"]
 
     def _configured_destinations(self) -> list[str]:
         """Destination keys ("drive_a"/"drive_b"/"ssh") worth tracking a schedule for.
@@ -226,49 +245,35 @@ class PdbuService:
     def per_destination_schedules(
         self, *, state: "scheduler.ReminderState | None" = None
     ) -> dict[str, "scheduler.ScheduleStatus"]:
-        """Reminder schedule computed separately for each configured destination.
+        """Schedule of each configured destination: that of the machine furthest behind on it."""
+        by_key: dict[str, list[scheduler.ScheduleStatus]] = {}
+        for (_, key), sched in self.machine_schedules(state=state).items():
+            by_key.setdefault(key, []).append(sched)
+        return {
+            key: scheduler.most_urgent(by_key[key]) for key in self._configured_destinations() if key in by_key
+        }
 
-        ``dashboard_status().schedule`` only reflects the single most
-        recent successful backup across *all* destinations, so one drive
-        can go unbacked-up for months while the other keeps it looking
-        healthy. This gives each destination its own overdue/next-due
-        answer using the same interval config and snooze state.
+    def overall_schedule(
+        self, *, state: "scheduler.ReminderState | None" = None
+    ) -> "scheduler.ScheduleStatus":
+        """When the next backup is due, whichever of these comes first.
+
+        - One interval after a usual machine's last success on *either* drive.
+        - When a single destination goes stale (see :meth:`machine_schedules`),
+          so that one drive in regular use can't hide a forgotten one.
         """
         state = state if state is not None else scheduler.load_state()
-        schedules = {}
-        for key in self._configured_destinations():
-            covered = [name for name in self.default_machines() if key in self.destinations_for(name)]
-            if not covered:
-                continue
-            times = [self.last_success(name, key) for name in covered]
-            schedules[key] = scheduler.compute_schedule(
-                self.cfg.reminders, None if None in times else min(times), state=state
+        schedules = list(self.machine_schedules(state=state).values())
+        drives = self._configured_drives()
+        for name in self.default_machines() if drives else []:
+            last = max((t for key in drives if (t := self.last_success(name, key)) is not None), default=None)
+            schedules.append(scheduler.compute_schedule(self.cfg.reminders, last, state=state))
+        if not schedules:  # nothing is configured yet
+            last_record = self.history.last_successful_backup()
+            return scheduler.compute_schedule(
+                self.cfg.reminders, last_record.end_time if last_record else None, state=state
             )
-        return schedules
-
-    def worst_case_last_backup(self) -> float | None:
-        """The "last successful backup" timestamp to drive the overall reminder.
-
-        Deliberately the *earliest* of each configured destination's own
-        last success (not the most recent success across all of them):
-        otherwise a healthy drive_a masks a drive_b that hasn't been
-        backed up in weeks. Falls back to the plain global last-success
-        lookup when no destination is configured yet (fresh install).
-        """
-        keys = self._configured_destinations()
-        if not keys:
-            last = self.history.last_successful_backup()
-            return last.end_time if last else None
-        timestamps = []
-        for key in keys:
-            for name in self.default_machines():
-                if key not in self.destinations_for(name):
-                    continue
-                last = self.last_success(name, key)
-                if last is None:
-                    return None  # this machine has never been saved there
-                timestamps.append(last)
-        return min(timestamps) if timestamps else None
+        return scheduler.most_urgent(schedules)
 
     # -- drive preparation ---------------------------------------------
 
@@ -327,8 +332,6 @@ class PdbuService:
         """
         drive_cfg = _drive_config(self.cfg, drive_key)
         target = self.machine(machine)
-        if target.cfg.drives and drive_key not in target.cfg.drives and not for_reading:
-            raise ServiceError(f"{target.name} is not set to be backed up to {drive_cfg.name}")
         if not target.is_local and not drive_cfg.backup_subdir:
             raise ServiceError(f"{drive_cfg.name} needs a backup_subdir before it can hold several machines")
         status = self.drive_statuses()[drive_key]

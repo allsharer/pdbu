@@ -74,7 +74,6 @@ class MachineConfig:
     include_home: bool = True
     include_system: bool = True  # databases, service data and system settings
     exclude: list[str] = field(default_factory=list)  # added to the general exclusions
-    drives: list[str] = field(default_factory=list)  # e.g. ["drive_a"]; empty = every drive
 
 
 @dataclass
@@ -334,7 +333,7 @@ def _validate_machines(cfg: Config, errors: list[str]) -> None:
         where = f"machines.{name}"
         if not _MACHINE_NAME_RE.fullmatch(name):
             errors.append(f"{where}: names may only contain letters, digits, '-' and '_'")
-        for key in ("hosts", "exclude", "drives"):
+        for key in ("hosts", "exclude"):
             value = getattr(machine, key)
             if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
                 errors.append(f"{where}.{key} must be a list of strings")
@@ -353,9 +352,6 @@ def _validate_machines(cfg: Config, errors: list[str]) -> None:
             errors.append(f"{where}.home_directory must be set")
         if not machine.include_home and not machine.include_system:
             errors.append(f"{where} has both include_home and include_system turned off")
-        for drive in machine.drives:
-            if drive not in ("drive_a", "drive_b"):
-                errors.append(f"{where}.drives may only contain drive_a and drive_b")
 
 
 def _broad_exclusion_warnings(cfg: Config) -> list[str]:

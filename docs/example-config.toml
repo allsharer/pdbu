@@ -31,14 +31,12 @@ allow_unencrypted_system_data = false
 # One section per machine. 'pdbu machines add' writes these for you.
 [machines.desk]               # no hosts = this machine
 include_system = true         # databases, service data and system settings
-drives = ["drive_b"]
 
 [machines.server]
 hosts = ["192.168.1.20", "server.vpn"]  # tried in order
 username = "alice"
 home_directory = "/home/alice"
 exclude = ["/Projects/cache/"]          # leading slash = only this folder
-drives = ["drive_a"]
 
 [exclusions]
 # "Videos/" would skip every folder of that name, at any depth.
@@ -86,7 +84,7 @@ connect_timeout_seconds = 10
 bandwidth_limit_kbps = 0
 
 [reminders]
-interval_days = 7
+interval_days = 7              # a single drive of a pair is overdue after twice this
 snooze_hours = 24
 notifications_enabled = true
 

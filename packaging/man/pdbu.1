@@ -32,13 +32,15 @@ SSH status, recent operations.
 .TP
 .B backup \fR[\fB\-\-machine\fR \fINAME\fR ...|\fB\-\-all\-machines\fR] [\fB\-\-drive\-a\fR|\fB\-\-drive\-b\fR|\fB\-\-ssh\fR] [\fB\-\-dry\-run\fR] [\fB\-\-allow\-large\-delete\fR]
 Back up home folders, databases and system settings. Asks which machines
-unless they are named. Without a destination flag, each machine goes to the
-connected drive that has gone longest without it.
+unless they are named. All of them go to one drive. Without a destination flag,
+the drive that did not get the last successful backup is suggested; either may
+be chosen. When nobody can be asked, the suggested drive is used if it is
+connected, otherwise the other one.
 .TP
 .B machines \fR[\fBlist\fR]
 List the machines and what is saved of each; * marks the usual ones.
 .TP
-.B machines add \fINAME\fR [\fB\-\-host\fR \fIADDRESS\fR ...] [\fB\-\-user\fR \fIUSER\fR] [\fB\-\-home\fR \fIDIR\fR] [\fB\-\-drive\fR {drive\-a,drive\-b}] [\fB\-\-exclude\fR \fIPATTERN\fR] [\fB\-\-no\-home\fR] [\fB\-\-no\-system\fR]
+.B machines add \fINAME\fR [\fB\-\-host\fR \fIADDRESS\fR ...] [\fB\-\-user\fR \fIUSER\fR] [\fB\-\-home\fR \fIDIR\fR] [\fB\-\-exclude\fR \fIPATTERN\fR] [\fB\-\-no\-home\fR] [\fB\-\-no\-system\fR]
 Add a machine or replace its settings. \fBmachines remove\fR forgets it.
 .TP
 .B machines select \fINAME\fR ... [\fB\-\-ask\fR|\fB\-\-no\-ask\fR]

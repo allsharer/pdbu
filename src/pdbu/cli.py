@@ -20,7 +20,6 @@ import click
 
 from pdbu import (
     config as config_mod,
-    devices,
     doctor as doctor_mod,
     history as history_mod,
     machines as machines_mod,
@@ -249,6 +248,39 @@ def _open_destination(
     return _ensure_drive_ready(clictx, svc, key, machine, for_reading=for_reading)
 
 
+def _choose_drive(clictx: CliContext, svc) -> str | None:
+    """One drive for the whole run: the suggested one, unless the user prefers the other.
+
+    None means that no drive is connected.
+    """
+    suggested = svc.suggested_drive()
+    names = {key: getattr(svc.cfg, key).name for key in ("drive_a", "drive_b")}
+    connected = [key for key, s in svc.drive_statuses().items() if s.connected]
+    if not connected:
+        return None
+    if connected == [suggested] or not _interactive(clictx):
+        key = suggested if suggested in connected else connected[0]
+        if not clictx.quiet:
+            note = "" if key == suggested else f" ({names[suggested]} is suggested, but it is not connected)"
+            click.echo(f"Using {names[key]}{note}")
+        return key
+
+    letters = {"drive_a": "A", "drive_b": "B"}
+    click.echo("Which drive should be used?")
+    for key, letter in letters.items():
+        state = "connected" if key in connected else "not connected"
+        click.echo(f"  {letter}. {names[key]} ({state}){'  [suggested]' if key == suggested else ''}")
+    while True:
+        answer = click.prompt("A or B", default=letters[suggested]).strip().upper()
+        key = next((k for k, letter in letters.items() if letter == answer), None)
+        if key is None:
+            echo_warn("Please answer A or B.")
+        elif not svc.drive_statuses()[key].connected:
+            echo_warn(f"{names[key]} is not connected. Plug it in and answer again, or choose the other drive.")
+        else:
+            return key
+
+
 def _choose_machines(clictx: CliContext, svc, named: tuple[str, ...], every: bool) -> list[str]:
     """Machines for this run: as named, or asked for, or the usual ones."""
     if named and every:
@@ -412,9 +444,10 @@ def backup(
     """Back up the chosen machines: home folders, databases and system settings.
 
     Without --machine you are asked which ones; when nobody can be asked, the
-    usual ones are taken ('pdbu machines select' sets them). Each machine goes
-    to its own drive unless you name one. Trouble with one machine doesn't
-    stop the others.
+    usual ones are taken ('pdbu machines select' sets them). They all go to one
+    drive. Without --drive-a or --drive-b, the one not used for the last
+    successful backup is suggested, but you may use either. Trouble with one
+    machine doesn't stop the others.
     """
     chosen = _chosen_destination(drive_a, drive_b, use_ssh)
     svc = clictx.service()
@@ -430,6 +463,8 @@ def backup(
         force = True
 
     names = _choose_machines(clictx, svc, machine_names, all_machines)
+    # Settled once: the suggestion changes as soon as the first machine succeeds.
+    chosen = chosen or _choose_drive(clictx, svc)
     outcomes: dict[str, str] = {}
     codes: list[int] = []
     with _put_drives_back(svc, always_lock=not dry_run) as used:
@@ -701,7 +736,7 @@ def drives(clictx: CliContext, as_json: bool):
     cfg = svc.cfg
     statuses = svc.drive_statuses()
     last = svc.history.last_successful_backup()
-    recommended = devices.recommend_next_drive(last.mode if last else None)
+    recommended = svc.suggested_drive()
 
     if as_json:
         data = {}
@@ -908,10 +943,8 @@ def machines_list(clictx: CliContext):
             parts.append(machines_mod.home_directory(cfg, target))
         if target.cfg.include_system:
             parts.append("databases and system settings")
-        drives = [getattr(cfg, key).name for key in target.cfg.drives] or ["any drive"]
         click.echo(f"{'*' if name in usual else ' '} {name}  ({where})")
         click.echo(f"      saves: {' + '.join(parts)}")
-        click.echo(f"      to:    {', '.join(drives)}")
     svc.close()
 
 
@@ -930,19 +963,18 @@ def _save_config(cfg: config_mod.Config) -> None:
 @click.option("--user", help="User to log in as (default: your own name).")
 @click.option("--port", default=22, show_default=True)
 @click.option("--home", help="Home folder there (default: asked of that machine).")
-@click.option("--drive", "drives", multiple=True, type=click.Choice(["drive-a", "drive-b"]), help="Only use this drive (repeatable).")
 @click.option("--exclude", multiple=True, help="Extra rsync exclusion for this machine (repeatable).")
 @click.option("--no-home", is_flag=True, help="Don't save the home folder.")
 @click.option("--no-system", is_flag=True, help="Don't save databases and system settings.")
 @pass_ctx
-def machines_add(clictx: CliContext, name, hosts, user, port, home, drives, exclude, no_home, no_system):
+def machines_add(clictx: CliContext, name, hosts, user, port, home, exclude, no_home, no_system):
     """Add machine NAME, or replace its settings, and back it up by default."""
     cfg = clictx.cfg
     usual = cfg.backup.machines or [machines_mod.local_machine(cfg).name]
     entry = config_mod.MachineConfig(
         hosts=list(hosts), username=(user or getpass.getuser()) if hosts else "", port=port,
         home_directory=home or "", include_home=not no_home, include_system=not no_system,
-        exclude=list(exclude), drives=[d.replace("-", "_") for d in drives],
+        exclude=list(exclude),
     )
     if not hosts and name != machines_mod.local_hostname():
         raise click.UsageError(
@@ -1136,9 +1168,9 @@ def schedule(clictx: CliContext, interval_str: str | None):
 
     svc = clictx.service()
     last = svc.history.last_successful_backup()
-    sched = scheduler.compute_schedule(cfg.reminders, last.end_time if last else None)
+    sched = svc.overall_schedule()
     click.echo(f"Interval: {cfg.reminders.interval_days} day(s)")
-    click.echo(f"Last successful backup: {_format_timestamp(sched.last_successful_backup)}")
+    click.echo(f"Last successful backup: {_format_timestamp(last.end_time if last else None)}")
     click.echo(f"Next due: {_format_timestamp(sched.next_due_at)}")
     click.echo(f"Due now: {sched.due_now}")
     svc.close()
@@ -1149,7 +1181,7 @@ def schedule(clictx: CliContext, interval_str: str | None):
 # ---------------------------------------------------------------------------
 
 def _reminder_body(svc: service_mod.PdbuService, sched: scheduler.ScheduleStatus) -> str:
-    if sched.last_successful_backup is None:
+    if svc.history.last_successful_backup() is None:
         return "No backup has been completed yet."
 
     per_dest = svc.per_destination_schedules()
@@ -1164,7 +1196,10 @@ def _reminder_body(svc: service_mod.PdbuService, sched: scheduler.ScheduleStatus
             for key in overdue
         )
         return f"{names} overdue for backup ({ages})."
-    return f"It has been {_format_ago(sched.last_successful_backup)} since your last successful backup."
+    if sched.last_successful_backup is None:
+        return "At least one machine has never been backed up. See 'pdbu status'."
+    which = "one of your machines" if len(svc.default_machines()) > 1 else "this machine"
+    return f"A backup is due. The last successful backup of {which} was {_format_ago(sched.last_successful_backup)}."
 
 
 @cli.command("reminder-check")
@@ -1188,7 +1223,7 @@ def reminder_check(clictx: CliContext):
         return
     svc = clictx.service()
     state = scheduler.load_state()
-    sched = scheduler.compute_schedule(cfg.reminders, svc.worst_case_last_backup(), state=state)
+    sched = svc.overall_schedule(state=state)
 
     if not scheduler.should_renotify(sched, state):
         svc.close()

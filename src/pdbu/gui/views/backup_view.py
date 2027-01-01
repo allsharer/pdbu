@@ -47,6 +47,7 @@ class BackupView(Gtk.Box):
         self.radio_ssh = Gtk.CheckButton(label="SSH destination")
         self.radio_ssh.set_group(self.radio_a)
         self.radio_a.set_active(True)
+        self._suggested: str | None = None
         for r in (self.radio_a, self.radio_b, self.radio_ssh):
             r.connect("toggled", lambda *_: self._update_paths())
             dest_box.append(r)
@@ -104,7 +105,24 @@ class BackupView(Gtk.Box):
 
     def refresh(self) -> None:
         self._load_machines()
+        self._update_suggestion()
         self._update_paths()
+
+    def _update_suggestion(self) -> None:
+        """Mark the suggested drive, and select it when the suggestion changes.
+
+        Otherwise the user's own choice is left alone.
+        """
+        svc = self.window.service
+        if svc is None:
+            return
+        suggested = svc.suggested_drive()
+        for key, radio in (("drive_a", self.radio_a), ("drive_b", self.radio_b)):
+            name = getattr(svc.cfg, key).name
+            radio.set_label(f"{name} (suggested)" if key == suggested else name)
+            if key == suggested != self._suggested:
+                radio.set_active(True)
+        self._suggested = suggested
 
     def _load_machines(self) -> None:
         """One tick box per machine; ticks already made are kept."""
@@ -292,6 +310,7 @@ class BackupView(Gtk.Box):
                     svc.unmount_drive(kind)
                 except service_mod.ServiceError as exc:
                     text = f"{text}\n{exc}"
+            self._update_suggestion()
             self.current_file_label.set_label("")
             self.result_label.set_label(f"{title}:\n{text if error is None else error}")
             return False

@@ -1,7 +1,7 @@
 """Tests for the per-destination reminder scheduling added to PdbuService.
 
 These use only config + a real (tmp_path-backed) HistoryStore -- no drive
-detection or rsync involved -- since worst_case_last_backup() and
+detection or rsync involved -- since overall_schedule() and
 per_destination_schedules() are pure lookups over history + config.
 """
 
@@ -39,26 +39,63 @@ def _save_success(svc, mode, end_time):
 def test_no_destinations_configured_falls_back_to_global(svc):
     now = time.time()
     _save_success(svc, "ssh", now - 100)  # ssh disabled -> not "configured"
-    assert svc.worst_case_last_backup() == now - 100
+    assert svc.overall_schedule().last_successful_backup == now - 100
     assert svc.per_destination_schedules() == {}
 
 
-def test_worst_case_uses_earliest_configured_destination(svc):
+DAY = 86400
+
+
+@pytest.mark.parametrize("age_a, age_b, due, stale", [  # interval: 3 days; None = never
+    (1, 4, False, set()),            # taking turns on time
+    (2.9, 5.8, False, set()),
+    (3.1, 5.9, True, set()),         # neither drive used for an interval
+    (1, 6.1, True, {"drive_b"}),     # drive B forgotten for two intervals
+    (1, None, False, set()),         # drive B is new: it gets its turn first
+    (6.1, None, True, {"drive_a", "drive_b"}),
+    (None, None, True, {"drive_a", "drive_b"}),
+])
+def test_drives_take_turns(svc, age_a, age_b, due, stale):
     now = time.time()
     svc.cfg.drive_a.filesystem_uuid = "FS-A"
     svc.cfg.drive_b.filesystem_uuid = "FS-B"
-    _save_success(svc, "drive_a", now - 1 * 86400)   # recent
-    _save_success(svc, "drive_b", now - 20 * 86400)  # stale
+    for key, age in (("drive_a", age_a), ("drive_b", age_b)):
+        if age is not None:
+            _save_success(svc, key, now - age * DAY)
+    assert svc.overall_schedule().due_now is due
+    assert {key for key, s in svc.per_destination_schedules().items() if s.overdue} == stale
 
-    assert svc.worst_case_last_backup() == pytest.approx(now - 20 * 86400, abs=2)
 
-
-def test_worst_case_none_if_any_configured_destination_never_succeeded(svc):
+def test_new_drive_is_flagged_even_if_the_other_stays_in_use(svc):
     svc.cfg.drive_a.filesystem_uuid = "FS-A"
     svc.cfg.drive_b.filesystem_uuid = "FS-B"
+    for age in (7, 4, 1):
+        _save_success(svc, "drive_a", time.time() - age * DAY)
+    assert svc.per_destination_schedules()["drive_b"].overdue and svc.overall_schedule().due_now
+
+
+def test_single_drive_is_due_after_one_interval(svc):
+    svc.cfg.drive_a.filesystem_uuid = "FS-A"
+    _save_success(svc, "drive_a", time.time() - 3.1 * DAY)
+    assert svc.per_destination_schedules()["drive_a"].overdue and svc.overall_schedule().due_now
+
+
+def test_each_machine_counts_separately(svc):
+    svc.cfg.drive_a.filesystem_uuid = "FS-A"
+    svc.cfg.drive_b.filesystem_uuid = "FS-B"
+    svc.cfg.machines["server"] = config.MachineConfig(hosts=["h"], home_directory="/home/a")
+    svc.cfg.backup.machines = [svc.local_name, "server"]
     _save_success(svc, "drive_a", time.time())
-    # drive_b configured but never backed up
-    assert svc.worst_case_last_backup() is None
+    assert svc.overall_schedule().due_now  # the server was never backed up
+    assert svc.machine_schedules()["server", "drive_a"].overdue
+
+
+def test_drive_use_does_not_hide_a_late_ssh_backup(svc):
+    svc.cfg.drive_a.filesystem_uuid = "FS-A"
+    svc.cfg.ssh.enabled = True
+    _save_success(svc, "drive_a", time.time())
+    _save_success(svc, "ssh", time.time() - 3.1 * DAY)
+    assert svc.per_destination_schedules()["ssh"].overdue and svc.overall_schedule().due_now
 
 
 def test_per_destination_schedules_flags_only_the_stale_drive(svc):

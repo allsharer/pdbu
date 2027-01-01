@@ -48,11 +48,18 @@ def compute_schedule(
     *,
     now: float | None = None,
     state: ReminderState | None = None,
+    intervals: int = 1,
+    since: float | None = None,
 ) -> ScheduleStatus:
-    now = now if now is not None else time.time()
-    interval = interval_seconds(reminders)
+    """When the next backup is due, ``intervals`` reminder intervals after the last.
 
-    if last_successful_backup is None:
+    Without any backup it is due at once, or that long after ``since`` if given.
+    """
+    now = now if now is not None else time.time()
+    interval = interval_seconds(reminders) * intervals
+    start = last_successful_backup if last_successful_backup is not None else since
+
+    if start is None:
         # Never backed up: due immediately.
         return ScheduleStatus(
             last_successful_backup=None,
@@ -63,7 +70,7 @@ def compute_schedule(
             snoozed_until=state.snoozed_until if state else None,
         )
 
-    next_due_at = last_successful_backup + interval
+    next_due_at = start + interval
     overdue = now >= next_due_at
     return ScheduleStatus(
         last_successful_backup=last_successful_backup,
@@ -100,6 +107,13 @@ def save_state(state: ReminderState, path=None) -> None:
         json.dumps({"last_notified_at": state.last_notified_at, "snoozed_until": state.snoozed_until}),
         encoding="utf-8",
     )
+
+
+def most_urgent(schedules) -> ScheduleStatus:
+    """The one due first; something overdue that was never backed up beats all others."""
+    def due(s: ScheduleStatus) -> float:
+        return 0.0 if s.overdue and s.last_successful_backup is None else s.next_due_at or 0.0
+    return min(schedules, key=due)
 
 
 def snooze(reminders: RemindersConfig, *, now: float | None = None, path=None) -> ReminderState:

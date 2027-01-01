@@ -114,9 +114,15 @@ back up to it rather than risk mirroring onto the wrong disk.
 `pdbu drives` (or the Dashboard) shows which of Drive A / Drive B is
 currently connected, which one was used for the last successful backup,
 and recommends the *other* one for the next backup — so you naturally keep
-one drive off-site while backing up to the other. `pdbu backup` with no
-destination flag uses, for each machine, the connected drive that has gone
-longest without it.
+one drive off-site while backing up to the other.
+
+This is only a suggestion. Either drive can hold any machine, and one run puts
+all its machines on the same drive. `pdbu backup` with no destination flag
+asks which drive to use, with the suggested one as the default; it doesn't ask
+when the suggested drive is the only one connected. When nobody can be asked
+(`-y`, `-q`, or no terminal), it uses the suggested drive if connected,
+otherwise the other one. `--drive-a` or `--drive-b` skips the question. The
+GUI preselects the suggested drive.
 
 ### Unlocking a drive
 
@@ -162,14 +168,15 @@ an SSH key login, `rsync` and Python 3.11 or newer.
 
 ```bash
 pdbu machines add desk                                  # this machine, by its own name
-pdbu machines add server --host 192.168.1.20 --host server.vpn --drive drive-a
+pdbu machines add server --host 192.168.1.20 --host server.vpn
 pdbu machines install-collector desk                    # once each; asks for that machine's sudo password
 pdbu machines install-collector server
 pdbu machines test                                      # what can be reached, and what would be saved
 ```
 
-Several `--host` addresses are tried in order. `--drive` limits a machine to
-one drive. `--no-home` / `--no-system` leave out a part.
+Several `--host` addresses are tried in order. `--no-home` / `--no-system`
+leave out a part. Machines are not tied to a drive; a `drives` setting left
+over from version 2.0.0 is ignored.
 
 **Choosing machines.** `pdbu backup` asks which machines to include, offering
 the usual ones. Set those with `pdbu machines select desk server`; add
@@ -219,7 +226,7 @@ GUI: **Back Up Now** → tick the machines → choose Drive A / Drive B / SSH �
 CLI:
 
 ```bash
-pdbu backup                 # asks which machines; each goes to a connected drive of its own
+pdbu backup                 # asks which machines, and which drive (suggesting one)
 pdbu backup --machine server # just this one (repeatable)
 pdbu backup --all-machines
 pdbu backup --drive-a
@@ -290,9 +297,17 @@ pdbu schedule                    # show current schedule status
 ```
 
 Reminders are based on the last **successful** backup only — a failed or
-cancelled attempt doesn't reset the countdown, and each configured
-destination (drive A, drive B, SSH) and each usual machine is tracked separately, so one drive
-falling behind is caught even while the other keeps backing up on time.
+cancelled attempt doesn't reset the countdown. Each usual machine is tracked
+separately. With an interval of 7 days:
+
+- a backup is due 7 days after a machine's last one on *either* drive;
+- a single drive is overdue after 14 days (twice the interval, because the
+  drives take turns), so a forgotten drive is caught even while the other
+  keeps backing up on time. A drive that is new to a machine gets those 14
+  days from the machine's first backup on the other one;
+- with only one drive set up, that drive is overdue after 7 days;
+- the SSH destination, if enabled, is due every 7 days by itself.
+
 A `systemd --user` timer (`pdbu-reminder.timer`, installed by
 `install.sh`) runs `pdbu reminder-check` periodically; that command
 decides whether a notification is actually due and shows one with

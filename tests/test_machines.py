@@ -197,11 +197,11 @@ def test_select_sets_the_default(world):
 
 def test_add_asks_the_machine_for_its_home_and_remove_forgets_it(world, monkeypatch):
     monkeypatch.setenv("HOME", str(world["homes"]["server"]))
-    result = pdbu("machines", "add", "box", "--host", "box.lan", "--user", "ann", "--drive", "drive-a")
+    result = pdbu("machines", "add", "box", "--host", "box.lan", "--user", "ann")
     assert result.exit_code == 0, result.output
     cfg = config.load()
     assert cfg.machines["box"].home_directory == str(world["homes"]["server"])
-    assert cfg.machines["box"].drives == ["drive_a"] and "box" in cfg.backup.machines
+    assert "box" in cfg.backup.machines
     assert "box" in pdbu("machines").output
     assert pdbu("machines", "remove", "box").exit_code == 0
     assert "box" not in config.load().machines
@@ -226,18 +226,95 @@ def test_ssh_never_asks_and_always_checks_the_host_key(world):
     assert log and all("StrictHostKeyChecking=yes" in line and "BatchMode=yes" in line for line in log)
 
 
-def test_drive_preference_is_respected(world):
+def test_old_drive_setting_is_ignored(world):
+    path = config.paths.config_file()
+    path.write_text(path.read_text().replace("[machines.server]\n", '[machines.server]\ndrives = ["drive_b"]\n'))
+    assert 'drives = ["drive_b"]' in path.read_text()
+    assert pdbu("backup", "--drive-a").exit_code == 0
+    assert (world["root"] / "server/doc.txt").exists()
+
+
+@pytest.fixture
+def two_drives(world, monkeypatch):
+    """Both drives set up; ``connected`` says which are plugged in."""
+    roots = {}
     cfg = config.load()
-    cfg.machines["server"].drives = ["drive_b"]
+    for key in ("drive_a", "drive_b"):
+        mount = world["tmp"] / key
+        mount.mkdir()
+        drive = getattr(cfg, key)
+        drive.filesystem_uuid, drive.mount_point = f"FS-{key}", str(mount)
+        roots[key] = mount / drive.backup_subdir
     config.save(cfg)
-    result = pdbu("backup", "--drive-a")
-    assert result.exit_code == cli_mod.EXIT_ERROR and "not set to be backed up to" in result.output
-    assert not (world["root"] / "server").exists()
+    connected = {"drive_a", "drive_b"}
+
+    def detect(drive_cfg, devs=None):
+        on = drive_cfg.filesystem_uuid[3:] in connected
+        return devices.DriveStatus(
+            label=drive_cfg.name, configured=True, connected=on, is_luks=True, locked=False,
+            luks_device_path="/dev/fake", mapped_device_path="/dev/fake1" if on else None,
+            filesystem_uuid=drive_cfg.filesystem_uuid if on else None,
+            mountpoint=drive_cfg.mount_point if on else None, mounted=on, identity_verified=on,
+        )
+
+    monkeypatch.setattr(devices, "detect_drive_status", detect)
+    return {"roots": roots, "connected": connected}
+
+
+def used_drives():
+    """Drive of each backup, newest first."""
+    return [r["mode"] for r in json.loads(pdbu("history", "--json").output)]
+
+
+def test_all_machines_go_to_one_drive_and_the_next_run_takes_the_other(two_drives):
+    for key in ("drive_a", "drive_b", "drive_a"):
+        assert pdbu("backup").exit_code == 0
+        assert used_drives()[:2] == [key, key]
+    for root in two_drives["roots"].values():
+        assert (root / "desk/doc.txt").exists() and (root / "server/doc.txt").exists()
+
+
+def test_only_a_successful_backup_changes_the_suggestion(two_drives):
+    pdbu("backup", "--drive-a", "-m", "desk")
+    cfg = config.load()
+    cfg.machines["server"].hosts = ["down"]
+    config.save(cfg)
+    assert pdbu("backup", "--drive-b", "-m", "server").exit_code != 0
+    assert json.loads(pdbu("drives", "--json").output)["recommended_next"] == "drive_b"
+    assert json.loads(pdbu("status", "--json").output)["recommended_drive"] == "drive_b"
+
+
+@pytest.mark.parametrize("answer, expected", [("\n", "drive_b"), ("a\n", "drive_a"), ("x\nB\n", "drive_b")])
+def test_asks_which_drive_and_suggests_the_other(two_drives, monkeypatch, answer, expected):
+    change(ask_machines=False)
+    pdbu("backup", "--drive-a")
+    monkeypatch.setattr(cli_mod, "_interactive", lambda ctx: True)
+    result = pdbu("backup", input=answer)
+    assert result.exit_code == 0 and "Backup Drive B (connected)  [suggested]" in result.output, result.output
+    assert used_drives()[:2] == [expected, expected]
+
+
+def test_the_drive_used_last_can_be_used_when_the_other_is_away(two_drives, monkeypatch):
+    change(ask_machines=False)
+    pdbu("backup", "--drive-a")
+    two_drives["connected"].remove("drive_b")
+    result = pdbu("backup")
+    assert result.exit_code == 0 and "Backup Drive B is suggested, but it is not connected" in result.output
+    monkeypatch.setattr(cli_mod, "_interactive", lambda ctx: True)
+    result = pdbu("backup", input="\na\n")
+    assert result.exit_code == 0 and "Plug it in and answer again" in result.output
+    assert used_drives() == ["drive_a"] * 6
+
+
+def test_no_drive_connected_is_a_failure(two_drives):
+    two_drives["connected"].clear()
+    result = pdbu("backup")
+    assert result.exit_code == cli_mod.EXIT_ERROR and "Neither Backup Drive A nor Backup Drive B" in result.output
 
 
 @pytest.mark.parametrize("bad", [
     {"hosts": ["-oProxyCommand=x"]}, {"hosts": ["h"], "username": "-l"}, {"hosts": ["h"], "home_directory": "/"},
-    {"hosts": ["h"], "home_directory": "/home/../etc"}, {"hosts": ["h"]}, {"drives": ["drive_c"]},
+    {"hosts": ["h"], "home_directory": "/home/../etc"}, {"hosts": ["h"]},
 ])
 def test_unsafe_machine_settings_are_refused(bad):
     cfg = config.default_config()

@@ -126,7 +126,8 @@ versa), the overall "last successful backup" can still look healthy,
 because it used to reflect only the single most recent success across
 *either* drive. `pdbu status` and `pdbu doctor` now report each
 configured destination's own last-success time and flag it individually
-if it's overdue — check those rather than relying on the top-line
+if it's overdue (with two drives: after twice the reminder interval, as they
+take turns) — check those rather than relying on the top-line
 summary alone.
 
 ## `pdbu` runs a different program than expected
